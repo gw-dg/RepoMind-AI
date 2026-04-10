@@ -27,7 +27,7 @@ def extract_github(github_url: str):
         )
     
     repo = RepoData(
-        name=github_url.split("/")[-1],
+        name=github_url.rstrip("/").split("/")[-1],
         path=repo_path,
         languages=languages_detected,
         files=file_data
