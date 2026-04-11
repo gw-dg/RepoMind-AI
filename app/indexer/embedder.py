@@ -1,50 +1,145 @@
 """
 Embedder — converts chunk text to vectors via LiteLLM.
+Supports both cloud (Gemini) and local (Ollama) models.
 """
 
 from __future__ import annotations
 
+import logging
 import os
 
 import litellm
 
 from ..config.settings import get_settings
+from .rate_limiter import RateLimiter
+
+logger = logging.getLogger(__name__)
+
+# Module-level rate limiter instance (shared across calls)
+_limiter: RateLimiter | None = None
 
 
-def _ensure_api_key() -> None:
+def _get_limiter() -> RateLimiter:
+    global _limiter
+    if _limiter is None:
+        settings = get_settings()
+        _limiter = RateLimiter(
+            max_requests=settings.embedding_rate_limit,
+            per_seconds=60.0,
+        )
+    return _limiter
+
+
+def _ensure_api_keys() -> None:
     settings = get_settings()
     if settings.gemini_api_key:
         os.environ["GEMINI_API_KEY"] = settings.gemini_api_key
+    if settings.groq_api_key:
+        os.environ["GROQ_API_KEY"] = settings.groq_api_key
 
 
-def embed_texts(texts: list[str]) -> list[list[float]]:
-    """
-    Embed a list of texts using the configured model.
-
-    Args:
-        texts: List of strings to embed.
-
-    Returns:
-        List of embedding vectors.
-    """
-    _ensure_api_key()
+def _is_local_model() -> bool:
+    """Check if the configured embedding model is local (Ollama)."""
     settings = get_settings()
+    return settings.embedding_model.startswith("ollama/")
 
+
+# -------------------------------------------------------
+# Local embedding (Ollama) — no rate limits, no API keys
+# -------------------------------------------------------
+
+def _embed_texts_local(texts: list[str]) -> list[list[float]]:
+    """Embed texts using a local Ollama model. No rate limiting needed."""
+    settings = get_settings()
     vectors: list[list[float]] = []
 
-    # Process in batches
     batch_size = settings.embedding_batch_size
-    for i in range(0, len(texts), batch_size):
+    total_batches = (len(texts) + batch_size - 1) // batch_size
+
+    for batch_idx, i in enumerate(range(0, len(texts), batch_size)):
         batch = texts[i : i + batch_size]
+        logger.info(f"Embedding batch {batch_idx + 1}/{total_batches} ({len(batch)} texts) [local]")
+
         response = litellm.embedding(
             model=settings.embedding_model,
             input=batch,
-            dimensions=settings.embedding_dimensions,
         )
         for item in response.data:
             vectors.append(item["embedding"])
 
     return vectors
+
+
+# -------------------------------------------------------
+# Cloud embedding (Gemini) — with rate limiting + retries
+# -------------------------------------------------------
+
+# def _embed_texts_cloud(texts: list[str]) -> list[list[float]]:
+#     """Embed texts using a cloud API with rate limiting."""
+#     _ensure_api_keys()
+#     settings = get_settings()
+#     limiter = _get_limiter()
+#
+#     vectors: list[list[float]] = []
+#
+#     batch_size = settings.embedding_batch_size
+#     total_batches = (len(texts) + batch_size - 1) // batch_size
+#
+#     for batch_idx, i in enumerate(range(0, len(texts), batch_size)):
+#         batch = texts[i : i + batch_size]
+#         logger.info(f"Embedding batch {batch_idx + 1}/{total_batches} ({len(batch)} texts) [cloud]")
+#
+#         # Wait for rate limit slot
+#         limiter.wait_if_needed()
+#
+#         try:
+#             response = litellm.embedding(
+#                 model=settings.embedding_model,
+#                 input=batch,
+#                 dimensions=settings.embedding_dimensions,
+#             )
+#             for item in response.data:
+#                 vectors.append(item["embedding"])
+#
+#         except litellm.RateLimitError:
+#             # API returned 429 — wait and retry (up to 2 retries)
+#             for attempt in range(2):
+#                 limiter.wait_on_retry(settings.embedding_retry_delay)
+#                 try:
+#                     response = litellm.embedding(
+#                         model=settings.embedding_model,
+#                         input=batch,
+#                         dimensions=settings.embedding_dimensions,
+#                     )
+#                     for item in response.data:
+#                         vectors.append(item["embedding"])
+#                     break
+#                 except litellm.RateLimitError:
+#                     if attempt == 1:
+#                         raise
+#                     logger.warning(f"Retry {attempt + 1} also rate limited, waiting again...")
+#
+#     return vectors
+
+
+# -------------------------------------------------------
+# Public API — auto-selects local or cloud
+# -------------------------------------------------------
+
+def embed_texts(texts: list[str]) -> list[list[float]]:
+    """
+    Embed a list of texts using the configured model.
+    Automatically selects local (Ollama) or cloud (Gemini) path.
+    """
+    if _is_local_model():
+        return _embed_texts_local(texts)
+
+    # Cloud path (currently commented out — uncomment _embed_texts_cloud to use)
+    # return _embed_texts_cloud(texts)
+
+    # Fallback: use local-style call (no rate limiting)
+    _ensure_api_keys()
+    return _embed_texts_local(texts)
 
 
 def embed_single(text: str) -> list[float]:

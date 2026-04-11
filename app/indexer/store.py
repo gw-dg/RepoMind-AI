@@ -4,8 +4,18 @@ Store — Qdrant client wrapper for upserting and searching chunks.
 
 from __future__ import annotations
 
+import json
+import uuid
+
 from qdrant_client import QdrantClient
-from qdrant_client.models import Distance, PointStruct, VectorParams
+from qdrant_client.models import (
+    Distance,
+    FieldCondition,
+    Filter,
+    MatchValue,
+    PointStruct,
+    VectorParams,
+)
 
 from ..config.settings import get_settings
 
@@ -79,3 +89,64 @@ def get_collection_info(collection_name: str) -> dict:
         "name": collection_name,
         "points_count": info.points_count,
     }
+
+
+def store_special_chunk(
+    collection_name: str,
+    element_type: str,
+    name: str,
+    data: str,
+    vector: list[float],
+    extra_payload: dict | None = None,
+) -> None:
+    """Store a special chunk (graph, summary) in Qdrant."""
+    client = _get_client()
+
+    payload: dict = {
+        "element_type": element_type,
+        "name": name,
+        "text": data,
+        "repo_id": collection_name,
+        "file_path": "",
+        "language": "",
+        "start_line": 0,
+        "end_line": 0,
+        "parent": None,
+    }
+    if extra_payload:
+        payload.update(extra_payload)
+
+    point = PointStruct(
+        id=str(uuid.uuid4()),
+        vector=vector,
+        payload=payload,
+    )
+    client.upsert(collection_name=collection_name, points=[point])
+
+
+def get_special_chunk(
+    collection_name: str,
+    element_type: str,
+    name: str | None = None,
+) -> dict | None:
+    """Retrieve a special chunk by element_type (and optionally name)."""
+    client = _get_client()
+
+    conditions: list[FieldCondition] = [
+        FieldCondition(key="element_type", match=MatchValue(value=element_type))
+    ]
+    if name:
+        conditions.append(
+            FieldCondition(key="name", match=MatchValue(value=name))
+        )
+
+    results = client.scroll(
+        collection_name=collection_name,
+        scroll_filter=Filter(must=conditions),  # type: ignore[arg-type]
+        limit=1,
+    )
+
+    points = results[0]
+    if points:
+        return points[0].payload
+    return None

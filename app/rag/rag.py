@@ -31,6 +31,8 @@ def ask(
     settings = get_settings()
     if settings.gemini_api_key:
         os.environ["GEMINI_API_KEY"] = settings.gemini_api_key
+    if settings.groq_api_key:
+        os.environ["GROQ_API_KEY"] = settings.groq_api_key
 
     # 1. Retrieve
     results = retrieve(

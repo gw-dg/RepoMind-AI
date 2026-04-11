@@ -37,3 +37,42 @@ class ChatResponse(BaseModel):
     sources: list[dict]
     repo_id: str
     question: str
+
+
+# --- Graph ---
+
+class GraphEdgeResponse(BaseModel):
+    source: str
+    target: str
+    import_name: str
+
+
+class GraphResponse(BaseModel):
+    repo_id: str
+    nodes: int
+    edges: int
+    graph: list[GraphEdgeResponse]
+
+
+class DependenciesResponse(BaseModel):
+    file_path: str
+    dependencies: list[str]
+    dependents: list[str]
+
+
+# --- Summary ---
+
+class FileSummaryResponse(BaseModel):
+    file_path: str
+    language: str
+    summary: str
+    dependencies: list[str]
+    dependents: list[str]
+
+
+class RepoSummaryResponse(BaseModel):
+    repo_id: str
+    summary: str
+    file_count: int
+    languages: list[str]
+    file_summaries: list[FileSummaryResponse]
