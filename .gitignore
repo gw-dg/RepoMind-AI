@@ -11,3 +11,7 @@ wheels/
 data/
 # Virtual environments
 .venv
+
+node_modules/
+guidelines/
+.claude

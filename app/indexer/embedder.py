@@ -48,8 +48,10 @@ def _is_local_model() -> bool:
 # Local embedding (Ollama) — no rate limits, no API keys
 # -------------------------------------------------------
 
-def _embed_texts_local(texts: list[str]) -> list[list[float]]:
+def _embed_texts_local(texts: list[str], repo_id: str | None = None) -> list[list[float]]:
     """Embed texts using a local Ollama model. No rate limiting needed."""
+    from .progress import progress_store
+
     settings = get_settings()
     vectors: list[list[float]] = []
 
@@ -57,6 +59,10 @@ def _embed_texts_local(texts: list[str]) -> list[list[float]]:
     total_batches = (len(texts) + batch_size - 1) // batch_size
 
     for batch_idx, i in enumerate(range(0, len(texts), batch_size)):
+        # Check for cancellation
+        if repo_id and progress_store.is_cancelled(repo_id):
+            raise InterruptedError(f"Indexing cancelled for {repo_id}")
+
         batch = texts[i : i + batch_size]
         logger.info(f"Embedding batch {batch_idx + 1}/{total_batches} ({len(batch)} texts) [local]")
 
@@ -66,6 +72,10 @@ def _embed_texts_local(texts: list[str]) -> list[list[float]]:
         )
         for item in response.data:
             vectors.append(item["embedding"])
+
+        # Update progress
+        if repo_id:
+            progress_store.update(repo_id, indexed_chunks=len(vectors))
 
     return vectors
 
@@ -126,20 +136,20 @@ def _embed_texts_local(texts: list[str]) -> list[list[float]]:
 # Public API — auto-selects local or cloud
 # -------------------------------------------------------
 
-def embed_texts(texts: list[str]) -> list[list[float]]:
+def embed_texts(texts: list[str], repo_id: str | None = None) -> list[list[float]]:
     """
     Embed a list of texts using the configured model.
     Automatically selects local (Ollama) or cloud (Gemini) path.
     """
     if _is_local_model():
-        return _embed_texts_local(texts)
+        return _embed_texts_local(texts, repo_id=repo_id)
 
     # Cloud path (currently commented out — uncomment _embed_texts_cloud to use)
     # return _embed_texts_cloud(texts)
 
     # Fallback: use local-style call (no rate limiting)
     _ensure_api_keys()
-    return _embed_texts_local(texts)
+    return _embed_texts_local(texts, repo_id=repo_id)
 
 
 def embed_single(text: str) -> list[float]:

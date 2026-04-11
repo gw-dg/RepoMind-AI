@@ -39,12 +39,43 @@ def think_node(state: AgentState) -> AgentState:
     _ensure_api_keys()
     settings = get_settings()
 
-    response = litellm.completion(
-        model=settings.llm_model,
-        messages=state["messages"],
-        tools=TOOL_DEFINITIONS,
-        tool_choice="auto",
-    )
+    try:
+        response = litellm.completion(
+            model=settings.llm_model,
+            messages=state["messages"],
+            tools=TOOL_DEFINITIONS,
+            tool_choice="auto",
+        )
+    except Exception as e:
+        error_str = str(e)
+
+        # Groq sometimes rejects valid responses with "tool_use_failed"
+        # but includes the actual generation in "failed_generation"
+        if "failed_generation" in error_str:
+            import re
+            match = re.search(r'"failed_generation"\s*:\s*"(.*?)(?:"\s*[,}])', error_str, re.DOTALL)
+            if match:
+                generated = match.group(1)
+                # Unescape
+                generated = generated.replace("\\n", "\n").replace('\\"', '"').replace("\\\\", "\\")
+                # Remove the tool list dump if present
+                if "Available tools:" in generated:
+                    generated = generated[:generated.index("Available tools:")].strip()
+                if generated:
+                    state["final_answer"] = generated
+                    state["iteration"] += 1
+                    return state
+
+        # Fallback: check previous assistant messages
+        for msg in reversed(state["messages"]):
+            if msg["role"] == "assistant" and msg.get("content"):
+                state["final_answer"] = msg["content"]
+                state["iteration"] += 1
+                return state
+
+        state["final_answer"] = f"Sorry, I encountered an error. Please try rephrasing your question."
+        state["iteration"] += 1
+        return state
 
     message = response.choices[0].message
 

@@ -68,7 +68,7 @@ def index_chunks(
     # Embed all chunk texts
     texts = [chunk.text for chunk in chunks]
     try:
-        vectors = embed_texts(texts)
+        vectors = embed_texts(texts, repo_id=repo_id)
     except Exception as e:
         return IndexResult(
             repo_id=repo_id,

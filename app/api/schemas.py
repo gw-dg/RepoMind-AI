@@ -9,17 +9,17 @@ class RepoRequest(BaseModel):
 
 class RepoResponse(BaseModel):
     repo_id: str
-    total_files: int
-    chunked_files: int
-    total_chunks: int
-    indexed_chunks: int
-    processing_time: float
+    status: str
+    message: str
 
 
 class RepoStatusResponse(BaseModel):
     repo_id: str
-    indexed: bool
-    chunks: int
+    status: str  # "processing", "done", "failed", "not_found"
+    progress: int  # 0-100
+    total_chunks: int
+    indexed_chunks: int
+    message: str
 
 
 # --- Chat ---
@@ -27,16 +27,20 @@ class RepoStatusResponse(BaseModel):
 class ChatRequest(BaseModel):
     repo_id: str
     question: str
-    top_k: int = 5
-    language: str | None = None
-    element_type: str | None = None
 
 
-class ChatResponse(BaseModel):
-    answer: str
-    sources: list[dict]
+# --- Tree ---
+
+class TreeNode(BaseModel):
+    name: str
+    path: str
+    type: str  # "file" or "directory"
+    children: list["TreeNode"] = []
+
+
+class TreeResponse(BaseModel):
     repo_id: str
-    question: str
+    tree: list[TreeNode]
 
 
 # --- Graph ---
@@ -44,7 +48,6 @@ class ChatResponse(BaseModel):
 class GraphEdgeResponse(BaseModel):
     source: str
     target: str
-    import_name: str
 
 
 class GraphResponse(BaseModel):
@@ -54,25 +57,20 @@ class GraphResponse(BaseModel):
     graph: list[GraphEdgeResponse]
 
 
-class DependenciesResponse(BaseModel):
-    file_path: str
-    dependencies: list[str]
-    dependents: list[str]
+# --- File ---
 
-
-# --- Summary ---
-
-class FileSummaryResponse(BaseModel):
+class FileResponse(BaseModel):
     file_path: str
     language: str
-    summary: str
+    content: str
+    lines: int
     dependencies: list[str]
     dependents: list[str]
 
 
-class RepoSummaryResponse(BaseModel):
+# --- Cancel ---
+
+class CancelResponse(BaseModel):
     repo_id: str
-    summary: str
-    file_count: int
-    languages: list[str]
-    file_summaries: list[FileSummaryResponse]
+    status: str
+    message: str
