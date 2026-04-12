@@ -11,8 +11,20 @@ from pathlib import Path
 from fastapi import APIRouter, HTTPException
 from fastapi.sse import EventSourceResponse, ServerSentEvent
 
+import uuid
+
 from ..agent.agent import run_agent
 from ..chunker.language_loader import LanguageLoader
+from ..db.engine import get_db
+from ..db.session_store import (
+    add_message,
+    create_session,
+    delete_session,
+    get_messages,
+    get_session,
+    list_sessions,
+)
+from ..chunker.chunk_builder import chunk_file
 from ..graph.builder import build_graph
 from ..graph.models import DependencyGraph
 from ..indexer.embedder import embed_single
@@ -32,9 +44,12 @@ from .schemas import (
     FileResponse,
     GraphEdgeResponse,
     GraphResponse,
+    MessageResponse,
     RepoRequest,
     RepoResponse,
     RepoStatusResponse,
+    SessionDetailResponse,
+    SessionResponse,
     TreeNode,
     TreeResponse,
 )
@@ -244,13 +259,39 @@ def cancel_repo(repo_id: str):
 
 @router.post("/chat", response_class=EventSourceResponse)
 def chat_stream(chat_input: ChatRequest):
-    """Chat with the agent. Returns SSE stream with tool calls and final answer."""
+    """Chat with the agent. Returns SSE stream with tool calls and final answer.
+    Creates a session on first message if session_id is None."""
     if not collection_exists(chat_input.repo_id):
         raise HTTPException(status_code=404, detail=f"Repo '{chat_input.repo_id}' not found")
 
     def event_stream():
+        db = next(get_db())
+        session_id = None
+
         try:
-            response = run_agent(chat_input.repo_id, chat_input.question)
+            # Create or get session
+            if chat_input.session_id:
+                session_id = uuid.UUID(chat_input.session_id)
+            else:
+                # Create new session named after first message
+                session = create_session(db, chat_input.repo_id, chat_input.question)
+                session_id = session.id
+
+                # Send session_id to frontend
+                yield ServerSentEvent(
+                    data=json.dumps({
+                        "type": "session_created",
+                        "session_id": str(session_id),
+                        "name": session.name,
+                    }),
+                    event="session_created",
+                )
+
+            # Save user message
+            add_message(db, session_id, "user", chat_input.question)
+
+            # Run agent
+            response = run_agent(chat_input.repo_id, chat_input.question, session_id=str(session_id) if session_id else None)
 
             for tc in response.tool_calls:
                 yield ServerSentEvent(
@@ -267,15 +308,26 @@ def chat_stream(chat_input: ChatRequest):
                     "type": "answer",
                     "content": response.answer,
                     "iterations": response.iterations,
+                    "session_id": str(session_id),
                 }),
                 event="answer",
             )
+
+            # Save assistant message
+            tool_calls_data = [
+                {"tool": tc.tool, "args": tc.args, "result": tc.result}
+                for tc in response.tool_calls
+            ] if response.tool_calls else None
+
+            add_message(db, session_id, "assistant", response.answer, tool_calls_data)
 
         except Exception as e:
             yield ServerSentEvent(
                 data=json.dumps({"type": "error", "content": str(e)}),
                 event="error",
             )
+        finally:
+            db.close()
 
     return event_stream()
 
@@ -430,3 +482,148 @@ def list_repos():
         })
 
     return {"repos": repos}
+
+
+# -------------------------------------------------------
+# 9) GET /api/v1/sessions/{repo_id} — list sessions
+# -------------------------------------------------------
+
+@router.get("/sessions/{repo_id}")
+def get_sessions(repo_id: str):
+    """List all chat sessions for a repo."""
+    db = next(get_db())
+    try:
+        sessions = list_sessions(db, repo_id)
+        return {
+            "sessions": [
+                SessionResponse(
+                    id=str(s.id),
+                    repo_id=s.repo_id,
+                    name=s.name,
+                    created_at=s.created_at.isoformat(),
+                    updated_at=s.updated_at.isoformat(),
+                )
+                for s in sessions
+            ]
+        }
+    finally:
+        db.close()
+
+
+# -------------------------------------------------------
+# 10) GET /api/v1/sessions/{repo_id}/{session_id} — get messages
+# -------------------------------------------------------
+
+@router.get("/sessions/{repo_id}/{session_id}", response_model=SessionDetailResponse)
+def get_session_detail(repo_id: str, session_id: str):
+    """Get a session with all its messages."""
+    db = next(get_db())
+    try:
+        session = get_session(db, uuid.UUID(session_id))
+        if not session or session.repo_id != repo_id:
+            raise HTTPException(status_code=404, detail="Session not found")
+
+        messages = get_messages(db, session.id)
+
+        return SessionDetailResponse(
+            session=SessionResponse(
+                id=str(session.id),
+                repo_id=session.repo_id,
+                name=session.name,
+                created_at=session.created_at.isoformat(),
+                updated_at=session.updated_at.isoformat(),
+            ),
+            messages=[
+                MessageResponse(
+                    id=str(m.id),
+                    role=m.role,
+                    content=m.content,
+                    tool_calls=m.tool_calls,
+                    created_at=m.created_at.isoformat(),
+                )
+                for m in messages
+            ],
+        )
+    finally:
+        db.close()
+
+
+# -------------------------------------------------------
+# 11) DELETE /api/v1/sessions/{repo_id}/{session_id} — delete session
+# -------------------------------------------------------
+
+@router.delete("/sessions/{repo_id}/{session_id}")
+def delete_session_endpoint(repo_id: str, session_id: str):
+    """Delete a chat session and its messages."""
+    db = next(get_db())
+    try:
+        success = delete_session(db, uuid.UUID(session_id))
+        if not success:
+            raise HTTPException(status_code=404, detail="Session not found")
+        return {"status": "deleted"}
+    finally:
+        db.close()
+
+
+# -------------------------------------------------------
+# 12) GET /api/v1/summary/{repo_id}/file — file summary (lazy cached)
+# -------------------------------------------------------
+
+@router.get("/summary/{repo_id}/file")
+def get_file_summary_endpoint(repo_id: str, file_path: str):
+    """Get AI summary for a specific file. Lazy-cached in Qdrant."""
+    from ..summarizer.file_summarizer import summarize_file
+
+    # 1. Check Qdrant cache
+    cache_name = f"file_summary:{file_path}"
+    stored = get_special_chunk(repo_id, "file_summary", name=cache_name)
+    if stored and stored.get("text"):
+        return json.loads(stored["text"])
+
+    # 2. Not cached — generate it
+    repo_root = os.path.join("data/repos", repo_id)
+    full_path = os.path.join(repo_root, file_path)
+
+    if not os.path.exists(full_path):
+        raise HTTPException(status_code=404, detail=f"File '{file_path}' not found")
+
+    try:
+        chunks = chunk_file(file_path, open(full_path, "rb").read())
+    except Exception:
+        raise HTTPException(status_code=400, detail=f"Could not chunk '{file_path}'")
+
+    if not chunks:
+        raise HTTPException(status_code=400, detail=f"No chunks for '{file_path}'")
+
+    # Get graph for context
+    graph_stored = get_special_chunk(repo_id, "dependency_graph")
+    if graph_stored and graph_stored.get("text"):
+        graph = DependencyGraph(**json.loads(graph_stored["text"]))
+    else:
+        graph = DependencyGraph(nodes=[], edges=[], adjacency={}, reverse={})
+
+    summary = summarize_file(file_path, chunks, graph)
+
+    response_data = {
+        "file_path": summary.file_path,
+        "language": summary.language,
+        "summary": summary.summary,
+        "dependencies": summary.dependencies,
+        "dependents": summary.dependents,
+    }
+
+    # 3. Store in Qdrant for future
+    try:
+        vector = embed_single(f"file summary {file_path}")
+        store_special_chunk(
+            collection_name=repo_id,
+            element_type="file_summary",
+            name=cache_name,
+            data=json.dumps(response_data),
+            vector=vector,
+            extra_payload={"file_path": file_path},
+        )
+    except Exception:
+        pass
+
+    return response_data

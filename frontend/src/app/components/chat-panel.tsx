@@ -1,8 +1,14 @@
 import { useState, useRef, useEffect } from "react";
+import { useQueryClient } from "@tanstack/react-query";
 import { Send, FileSearch, GitFork, Loader2 } from "lucide-react";
-import { ScrollArea } from "./ui/scroll-area";
+import { toast } from "sonner";
+import ReactMarkdown from "react-markdown";
+import remarkGfm from "remark-gfm";
+import rehypeHighlight from "rehype-highlight";
+import "highlight.js/styles/github-dark.css";
 import { Badge } from "./ui/badge";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "./ui/collapsible";
+import { fetchSessionMessages } from "../lib/api";
 
 const BASE_URL = "http://localhost:8000/api/v1";
 
@@ -20,7 +26,6 @@ interface Message {
 
 function ToolCallBadge({ toolCall }: { toolCall: ToolCall }) {
   const [isOpen, setIsOpen] = useState(false);
-
   const icon = toolCall.name.includes("search") ? FileSearch : GitFork;
   const Icon = icon;
 
@@ -48,15 +53,56 @@ function ToolCallBadge({ toolCall }: { toolCall: ToolCall }) {
 
 interface ChatPanelProps {
   repoId: string;
+  sessionId: string | null;
+  onSessionCreated: (sessionId: string) => void;
+  onFileClick?: (path: string) => void;
 }
 
-export function ChatPanel({ repoId }: ChatPanelProps) {
+const FILE_PATH_RE = /^[\w\-./]+\.\w{1,10}$/;
+
+function isFilePath(text: string): boolean {
+  const trimmed = text.trim();
+  return FILE_PATH_RE.test(trimmed) && (trimmed.includes("/") || trimmed.includes("."));
+}
+
+export function ChatPanel({ repoId, sessionId, onSessionCreated, onFileClick }: ChatPanelProps) {
   const [messages, setMessages] = useState<Message[]>([]);
   const [input, setInput] = useState("");
   const [isLoading, setIsLoading] = useState(false);
   const scrollRef = useRef<HTMLDivElement>(null);
   const botMessageIdRef = useRef<string | null>(null);
+  const currentSessionId = useRef<string | null>(sessionId);
+  const queryClient = useQueryClient();
 
+  // Keep ref in sync
+  useEffect(() => {
+    currentSessionId.current = sessionId;
+  }, [sessionId]);
+
+  // Load messages when session changes
+  useEffect(() => {
+    if (!sessionId || !repoId) {
+      setMessages([]);
+      return;
+    }
+
+    fetchSessionMessages(repoId, sessionId).then((data) => {
+      const loaded: Message[] = data.messages.map((m) => ({
+        id: m.id,
+        role: m.role as "user" | "assistant",
+        content: m.content,
+        toolCalls: m.tool_calls?.map((tc) => ({
+          name: tc.tool,
+          args: tc.args ? JSON.stringify(tc.args) : undefined,
+        })),
+      }));
+      setMessages(loaded);
+    }).catch(() => {
+      setMessages([]);
+    });
+  }, [sessionId, repoId]);
+
+  // Auto-scroll
   useEffect(() => {
     if (scrollRef.current) {
       scrollRef.current.scrollIntoView({ behavior: "smooth" });
@@ -69,14 +115,12 @@ export function ChatPanel({ repoId }: ChatPanelProps) {
     const question = input.trim();
     setInput("");
 
-    // Add user message
     const userMsg: Message = {
       id: Date.now().toString(),
       role: "user",
       content: question,
     };
 
-    // Create empty bot message that will be updated in place
     const botMsgId = (Date.now() + 1).toString();
     const botMsg: Message = {
       id: botMsgId,
@@ -93,7 +137,11 @@ export function ChatPanel({ repoId }: ChatPanelProps) {
       const response = await fetch(`${BASE_URL}/chat`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ repo_id: repoId, question }),
+        body: JSON.stringify({
+          repo_id: repoId,
+          question,
+          session_id: currentSessionId.current,
+        }),
       });
 
       if (!response.ok || !response.body) {
@@ -110,19 +158,13 @@ export function ChatPanel({ repoId }: ChatPanelProps) {
         const { done, value } = await reader.read();
         if (done) break;
 
-        const chunk = decoder.decode(value, { stream: true });
-        console.log("Raw SSE chunk:", JSON.stringify(chunk));
-        buffer += chunk;
-
-        // Split on double newline (SSE event boundary)
+        buffer += decoder.decode(value, { stream: true });
         const events = buffer.split("\n\n");
         buffer = events.pop() || "";
-        console.log("Events found:", events.length, "Buffer remaining:", JSON.stringify(buffer));
 
         for (const eventBlock of events) {
           if (!eventBlock.trim()) continue;
 
-          // Extract data line from the event block
           let data = "";
           for (const line of eventBlock.split("\n")) {
             if (line.startsWith("data: ")) {
@@ -135,15 +177,17 @@ export function ChatPanel({ repoId }: ChatPanelProps) {
           try {
             let parsed = JSON.parse(data);
             if (typeof parsed === "string") parsed = JSON.parse(parsed);
-            console.log("Parsed SSE event:", parsed, "typeof:", typeof parsed, "type field:", parsed.type);
 
-            if (parsed.type === "tool_call") {
+            if (parsed.type === "session_created") {
+              // New session created — update parent
+              currentSessionId.current = parsed.session_id;
+              onSessionCreated(parsed.session_id);
+              queryClient.invalidateQueries({ queryKey: ["sessions", repoId] });
+            } else if (parsed.type === "tool_call") {
               toolCalls.push({
                 name: parsed.tool || "unknown",
                 args: parsed.args ? JSON.stringify(parsed.args) : undefined,
               });
-
-              // Update bot message with tool calls
               setMessages((prev) =>
                 prev.map((msg) =>
                   msg.id === botMsgId
@@ -153,8 +197,6 @@ export function ChatPanel({ repoId }: ChatPanelProps) {
               );
             } else if (parsed.type === "answer") {
               answer = parsed.content || "";
-
-              // Update bot message with final answer
               setMessages((prev) =>
                 prev.map((msg) =>
                   msg.id === botMsgId
@@ -163,7 +205,6 @@ export function ChatPanel({ repoId }: ChatPanelProps) {
                 )
               );
             } else if (parsed.type === "error") {
-              // Only show error if we don't already have an answer
               if (!answer) {
                 setMessages((prev) =>
                   prev.map((msg) =>
@@ -175,13 +216,11 @@ export function ChatPanel({ repoId }: ChatPanelProps) {
               }
             }
           } catch {
-            console.error("Failed to parse SSE data:", data);
+            // skip
           }
         }
       }
 
-      // If no answer was received, show error
-      console.log("After loop - answer:", answer ? answer.substring(0, 50) : "EMPTY", "toolCalls:", toolCalls.length);
       if (!answer && toolCalls.length === 0) {
         setMessages((prev) =>
           prev.map((msg) =>
@@ -193,10 +232,11 @@ export function ChatPanel({ repoId }: ChatPanelProps) {
       }
     } catch (err) {
       const errorMsg = err instanceof Error ? err.message : "Unknown error";
+      toast.error(`Chat error: ${errorMsg}`);
       setMessages((prev) =>
         prev.map((msg) =>
           msg.id === botMsgId
-            ? { ...msg, content: `Error: ${errorMsg}` }
+            ? { ...msg, content: `Something went wrong. Please try again.` }
             : msg
         )
       );
@@ -228,8 +268,49 @@ export function ChatPanel({ repoId }: ChatPanelProps) {
                 </span>
               </div>
               {message.content && (
-                <div className="text-sm text-zinc-700 dark:text-zinc-300 leading-relaxed whitespace-pre-wrap">
-                  {message.content}
+                <div className="text-sm text-zinc-700 dark:text-zinc-300 leading-relaxed prose prose-sm dark:prose-invert prose-pre:bg-zinc-900 prose-pre:border prose-pre:border-zinc-700 prose-code:before:content-none prose-code:after:content-none max-w-none">
+                  {message.role === "user" ? (
+                    <p>{message.content}</p>
+                  ) : (
+                    <ReactMarkdown
+                      remarkPlugins={[remarkGfm]}
+                      rehypePlugins={[rehypeHighlight]}
+                      components={{
+                        code({ className, children, ...props }) {
+                          const isInline = !className;
+                          const text = String(children).replace(/\n$/, "");
+
+                          if (isInline && isFilePath(text)) {
+                            return (
+                              <code
+                                className="px-1.5 py-0.5 bg-blue-50 dark:bg-blue-950 rounded text-xs font-mono text-blue-600 dark:text-blue-400 cursor-pointer hover:underline hover:bg-blue-100 dark:hover:bg-blue-900 transition-colors"
+                                onClick={() => onFileClick?.(text)}
+                                title={`Open ${text}`}
+                                {...props}
+                              >
+                                {children}
+                              </code>
+                            );
+                          }
+
+                          if (isInline) {
+                            return (
+                              <code className="px-1.5 py-0.5 bg-zinc-100 dark:bg-zinc-800 rounded text-xs font-mono text-pink-600 dark:text-pink-400" {...props}>
+                                {children}
+                              </code>
+                            );
+                          }
+                          return (
+                            <code className={className} {...props}>
+                              {children}
+                            </code>
+                          );
+                        },
+                      }}
+                    >
+                      {message.content}
+                    </ReactMarkdown>
+                  )}
                 </div>
               )}
               {message.toolCalls && message.toolCalls.length > 0 && (

@@ -33,6 +33,9 @@ class Settings(BaseSettings):
     qdrant_url: str = "http://localhost:6333"
     qdrant_api_key: str = ""
 
+    # Database
+    database_url: str = "postgresql://repomind:repomind@localhost:5432/repomind"
+
     # Repo
     clone_path: str = "data/repos"
 

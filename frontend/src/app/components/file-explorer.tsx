@@ -1,7 +1,7 @@
 import { useState } from "react";
 import { useQuery } from "@tanstack/react-query";
-import { ChevronRight, ChevronDown, FileCode, Folder, GitBranch } from "lucide-react";
-import { ScrollArea } from "./ui/scroll-area";
+import { ChevronRight, ChevronDown, Folder, FileText, Package } from "lucide-react";
+import { FileIcon } from "./file-icon";
 import { cn } from "./ui/utils";
 import { fetchTreeList, fetchGraph, type TreeNode as ApiTreeNode } from "../lib/api";
 
@@ -44,7 +44,7 @@ function TreeNode({ node, level, onSelect, selectedPath }: TreeNodeProps) {
         {node.type === "directory" ? (
           <Folder className="w-4 h-4 text-zinc-500" />
         ) : (
-          <FileCode className="w-4 h-4 text-zinc-500" />
+          <FileIcon fileName={node.name} />
         )}
         <span className={cn(
           "text-zinc-700 dark:text-zinc-300",
@@ -90,8 +90,7 @@ export function FileExplorer({ repoId, onFileSelect, selectedPath }: FileExplore
   });
 
   const tree = treeData?.tree || [];
-  const graphEdges = graphData?.edges || 0;
-  const graphNodes = graphData?.nodes || 0;
+  const fileCount = graphData?.nodes || 0;
 
   return (
     <div className="h-full flex flex-col bg-white dark:bg-zinc-950 border-r border-zinc-200 dark:border-zinc-800">
@@ -120,13 +119,18 @@ export function FileExplorer({ repoId, onFileSelect, selectedPath }: FileExplore
       </div>
 
       <div className="border-t border-zinc-200 dark:border-zinc-800 p-4 space-y-3">
-        <div className="flex items-center gap-2 text-sm text-zinc-600 dark:text-zinc-400">
-          <GitBranch className="w-4 h-4" />
-          <span className="font-medium">Graph</span>
+        <div className="text-xs font-semibold text-zinc-600 dark:text-zinc-400 mb-2">
+          Repo Info
         </div>
-        <div className="space-y-1 text-xs text-zinc-500 dark:text-zinc-500">
-          <div>{graphEdges} edges</div>
-          <div>{graphNodes} files</div>
+        <div className="space-y-2">
+          <div className="flex items-center gap-2 text-xs text-zinc-700 dark:text-zinc-300">
+            <FileText className="w-3.5 h-3.5 text-zinc-500" />
+            <span>{fileCount} files</span>
+          </div>
+          <div className="flex items-center gap-2 text-xs text-zinc-700 dark:text-zinc-300">
+            <Package className="w-3.5 h-3.5 text-zinc-500" />
+            <span>{repoId || "No repo selected"}</span>
+          </div>
         </div>
       </div>
     </div>

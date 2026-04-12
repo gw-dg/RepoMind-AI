@@ -47,18 +47,38 @@ export interface Repo {
 }
 
 export interface ChatEvent {
-  type: "tool_call" | "answer" | "error";
+  type: "tool_call" | "answer" | "error" | "session_created";
   tool?: string;
   args?: Record<string, unknown>;
   content?: string;
   iterations?: number;
+  session_id?: string;
+  name?: string;
 }
 
-// --- API functions ---
+export interface SessionItem {
+  id: string;
+  repo_id: string;
+  name: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface MessageItem {
+  id: string;
+  role: string;
+  content: string;
+  tool_calls: { tool: string; args: Record<string, unknown>; result: string }[] | null;
+  created_at: string;
+}
+
+// --- Repos ---
 
 export function fetchRepos(): Promise<{ repos: Repo[] }> {
   return fetchJson("/repos");
 }
+
+// --- Tree & Graph ---
 
 export function fetchTreeList(repoId: string): Promise<{ repo_id: string; tree: TreeNode[] }> {
   return fetchJson(`/treelist/${repoId}`);
@@ -68,9 +88,25 @@ export function fetchGraph(repoId: string): Promise<{ repo_id: string; nodes: nu
   return fetchJson(`/graph/${repoId}`);
 }
 
+// --- File ---
+
 export function fetchFile(repoId: string, filePath: string): Promise<FileData> {
   return fetchJson(`/file/${repoId}/${filePath}`);
 }
+
+export interface FileSummary {
+  file_path: string;
+  language: string;
+  summary: string;
+  dependencies: string[];
+  dependents: string[];
+}
+
+export function fetchFileSummary(repoId: string, filePath: string): Promise<FileSummary> {
+  return fetchJson(`/summary/${repoId}/file?file_path=${encodeURIComponent(filePath)}`);
+}
+
+// --- Indexing ---
 
 export function fetchStatus(repoId: string): Promise<RepoStatus> {
   return fetchJson(`/status/${repoId}`);
@@ -88,11 +124,35 @@ export function cancelRepo(repoId: string): Promise<{ repo_id: string; status: s
   return fetchJson(`/cancel/${repoId}`, { method: "POST" });
 }
 
-export async function* streamChat(repoId: string, question: string): AsyncGenerator<ChatEvent> {
+// --- Sessions ---
+
+export function fetchSessions(repoId: string): Promise<{ sessions: SessionItem[] }> {
+  return fetchJson(`/sessions/${repoId}`);
+}
+
+export function fetchSessionMessages(repoId: string, sessionId: string): Promise<{ session: SessionItem; messages: MessageItem[] }> {
+  return fetchJson(`/sessions/${repoId}/${sessionId}`);
+}
+
+export function deleteSession(repoId: string, sessionId: string): Promise<{ status: string }> {
+  return fetchJson(`/sessions/${repoId}/${sessionId}`, { method: "DELETE" });
+}
+
+// --- Chat SSE ---
+
+export async function* streamChat(
+  repoId: string,
+  question: string,
+  sessionId?: string | null,
+): AsyncGenerator<ChatEvent> {
   const res = await fetch(`${BASE_URL}/chat`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ repo_id: repoId, question }),
+    body: JSON.stringify({
+      repo_id: repoId,
+      question,
+      session_id: sessionId || null,
+    }),
   });
 
   if (!res.ok || !res.body) {
@@ -109,8 +169,6 @@ export async function* streamChat(repoId: string, question: string): AsyncGenera
 
     buffer += decoder.decode(value, { stream: true });
 
-    // SSE format: "event: xxx\ndata: yyy\n\n"
-    // Split on double newline to get complete events
     const events = buffer.split("\n\n");
     buffer = events.pop() || "";
 
@@ -120,15 +178,17 @@ export async function* streamChat(repoId: string, question: string): AsyncGenera
       let data = "";
       for (const line of eventBlock.split("\n")) {
         if (line.startsWith("data: ")) {
-          data = line.slice(6).trim();
+          data = line.substring(6).trim();
         }
       }
 
       if (data) {
         try {
-          yield JSON.parse(data) as ChatEvent;
+          let parsed = JSON.parse(data);
+          if (typeof parsed === "string") parsed = JSON.parse(parsed);
+          yield parsed as ChatEvent;
         } catch {
-          // skip malformed events
+          // skip malformed
         }
       }
     }

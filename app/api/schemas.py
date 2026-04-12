@@ -27,6 +27,30 @@ class RepoStatusResponse(BaseModel):
 class ChatRequest(BaseModel):
     repo_id: str
     question: str
+    session_id: str | None = None  # None = create new session on first message
+
+
+# --- Sessions ---
+
+class SessionResponse(BaseModel):
+    id: str
+    repo_id: str
+    name: str
+    created_at: str
+    updated_at: str
+
+
+class MessageResponse(BaseModel):
+    id: str
+    role: str
+    content: str
+    tool_calls: list[dict] | None = None
+    created_at: str
+
+
+class SessionDetailResponse(BaseModel):
+    session: SessionResponse
+    messages: list[MessageResponse]
 
 
 # --- Tree ---

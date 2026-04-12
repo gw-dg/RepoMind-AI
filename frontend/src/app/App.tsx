@@ -1,25 +1,46 @@
 import { useState, useEffect } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { Plus } from "lucide-react";
+import { useParams, useNavigate } from "react-router";
+import { Plus, X } from "lucide-react";
 import { ResizablePanelGroup, ResizablePanel, ResizableHandle } from "./components/ui/resizable";
 import { FileExplorer } from "./components/file-explorer";
 import { ChatPanel } from "./components/chat-panel";
 import { ContextPanel } from "./components/context-panel";
+import { SessionsSidebar } from "./components/sessions-sidebar";
 import { FileExplorerSkeleton, ChatPanelSkeleton, ContextPanelSkeleton } from "./components/skeleton-panels";
 import { AddRepoDialog } from "./components/add-repo-dialog";
 import { Progress } from "./components/ui/progress";
 import { Button } from "./components/ui/button";
-import { fetchRepos, ingestRepo, fetchStatus } from "./lib/api";
+import { Skeleton } from "./components/ui/skeleton";
+import { CommandPalette, SearchTrigger } from "./components/command-palette";
+import { toast } from "sonner";
+import { fetchRepos, ingestRepo, fetchStatus, cancelRepo } from "./lib/api";
 
 export default function App() {
+  const { repoId: urlRepoId, sessionId: urlSessionId } = useParams();
+  const navigate = useNavigate();
+
   const [selectedFile, setSelectedFile] = useState<string>();
-  const [repoId, setRepoId] = useState<string>("");
   const [isDialogOpen, setIsDialogOpen] = useState(false);
   const [isLoading, setIsLoading] = useState(false);
   const [loadingProgress, setLoadingProgress] = useState(0);
   const [loadingMessage, setLoadingMessage] = useState("");
   const [pendingRepoName, setPendingRepoName] = useState("");
+  const [isSidebarCollapsed, setIsSidebarCollapsed] = useState(false);
+  const [commandOpen, setCommandOpen] = useState(false);
   const queryClient = useQueryClient();
+
+  // Ctrl+K / Cmd+K to open command palette
+  useEffect(() => {
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.key === "k") {
+        e.preventDefault();
+        setCommandOpen((prev) => !prev);
+      }
+    };
+    window.addEventListener("keydown", handleKeyDown);
+    return () => window.removeEventListener("keydown", handleKeyDown);
+  }, []);
 
   const { data: reposData } = useQuery({
     queryKey: ["repos"],
@@ -28,10 +49,16 @@ export default function App() {
 
   const repos = reposData?.repos || [];
 
-  // Auto-select first repo if none selected
-  if (!repoId && repos.length > 0) {
-    setRepoId(repos[0].repo_id);
-  }
+  // Derive repoId and sessionId from URL
+  const repoId = urlRepoId || "";
+  const sessionId = urlSessionId || null;
+
+  // Auto-redirect to first repo if at root
+  useEffect(() => {
+    if (!urlRepoId && repos.length > 0) {
+      navigate(`/${repos[0].repo_id}`, { replace: true });
+    }
+  }, [urlRepoId, repos, navigate]);
 
   // Poll status while loading
   useEffect(() => {
@@ -47,9 +74,10 @@ export default function App() {
           setIsLoading(false);
           setLoadingProgress(100);
           setPendingRepoName("");
-          setRepoId(pendingRepoName);
           setSelectedFile(undefined);
           queryClient.invalidateQueries({ queryKey: ["repos"] });
+          navigate(`/${pendingRepoName}`);
+          toast.success(`Repository "${pendingRepoName}" indexed successfully!`);
 
           setTimeout(() => {
             setLoadingProgress(0);
@@ -57,19 +85,19 @@ export default function App() {
           }, 500);
         } else if (status.status === "failed") {
           setIsLoading(false);
-          setLoadingMessage(`Failed: ${status.message}`);
+          toast.error(`Indexing failed: ${status.message}`);
           setTimeout(() => {
             setLoadingProgress(0);
             setLoadingMessage("");
           }, 3000);
         }
       } catch {
-        // ignore polling errors
+        // ignore
       }
     }, 30000);
 
     return () => clearInterval(interval);
-  }, [isLoading, pendingRepoName, queryClient]);
+  }, [isLoading, pendingRepoName, queryClient, navigate]);
 
   const handleAddRepo = async (repoUrl: string) => {
     const name = repoUrl.replace(/\/$/, "").split("/").pop() || "";
@@ -82,7 +110,8 @@ export default function App() {
       await ingestRepo(repoUrl);
     } catch (err) {
       setIsLoading(false);
-      setLoadingMessage(`Error: ${err instanceof Error ? err.message : "Unknown error"}`);
+      const msg = err instanceof Error ? err.message : "Unknown error";
+      toast.error(`Failed to start indexing: ${msg}`);
       setTimeout(() => {
         setLoadingProgress(0);
         setLoadingMessage("");
@@ -90,35 +119,94 @@ export default function App() {
     }
   };
 
+  const handleCancelAnalysis = async () => {
+    if (pendingRepoName) {
+      try {
+        await cancelRepo(pendingRepoName);
+      } catch {
+        // ignore
+      }
+    }
+    setIsLoading(false);
+    setLoadingProgress(0);
+    setLoadingMessage("");
+    setPendingRepoName("");
+  };
+
+  const handleRepoChange = (newRepoId: string) => {
+    setSelectedFile(undefined);
+    navigate(`/${newRepoId}`);
+  };
+
+  const handleChatSelect = (rid: string, sid: string) => {
+    if (sid) {
+      navigate(`/${rid}/chat/${sid}`);
+    } else {
+      navigate(`/${rid}`);
+    }
+    if (rid !== repoId) {
+      setSelectedFile(undefined);
+    }
+  };
+
+  const handleNewChat = (forRepoId?: string) => {
+    const targetRepo = forRepoId || repoId;
+    setSelectedFile(undefined);
+    navigate(`/${targetRepo}`);
+  };
+
+  const handleSessionCreated = (newSessionId: string) => {
+    navigate(`/${repoId}/chat/${newSessionId}`, { replace: true });
+  };
+
   return (
     <div className="size-full bg-zinc-50 dark:bg-zinc-900">
       <header className="border-b border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-950 flex flex-col">
         <div className="flex items-center px-4 h-12">
-          <h1 className="text-base font-semibold text-zinc-900 dark:text-zinc-100">RepoMind</h1>
-          <div className="ml-auto flex items-center gap-2">
-            <select
-              value={repoId}
-              onChange={(e) => {
-                setRepoId(e.target.value);
-                setSelectedFile(undefined);
-              }}
-              className="text-sm px-3 py-1 bg-white dark:bg-zinc-950 border border-zinc-200 dark:border-zinc-800 rounded text-zinc-700 dark:text-zinc-300 focus:outline-none focus:ring-2 focus:ring-zinc-400 dark:focus:ring-zinc-600"
-            >
-              {repos.length === 0 && <option value="">No repos indexed</option>}
-              {repos.map((r) => (
-                <option key={r.repo_id} value={r.repo_id}>
-                  {r.repo_id} ({r.chunks} chunks)
-                </option>
-              ))}
-            </select>
-            <Button
-              size="icon"
-              variant="outline"
-              onClick={() => setIsDialogOpen(true)}
-              className="h-8 w-8"
-            >
-              <Plus className="h-4 w-4" />
-            </Button>
+          <div className="flex items-center gap-2">
+            <svg className="h-5 w-5 text-orange-500" viewBox="0 0 24 24" fill="currentColor">
+              <path d="M23.955 13.587l-1.342-4.135-2.664-8.189a.455.455 0 00-.867 0L16.418 9.45H7.582L4.918 1.263a.455.455 0 00-.867 0L1.387 9.452.045 13.587a.924.924 0 00.331 1.023L12 23.054l11.624-8.443a.92.92 0 00.331-1.024" />
+            </svg>
+            <h1 className="text-base font-semibold text-zinc-900 dark:text-zinc-100">RepoMind</h1>
+          </div>
+          <div className="flex-1 flex justify-center px-4">
+            <SearchTrigger onClick={() => setCommandOpen(true)} />
+          </div>
+          <div className="flex items-center gap-2">
+            {!isLoading ? (
+              <>
+                <select
+                  value={repoId}
+                  onChange={(e) => handleRepoChange(e.target.value)}
+                  className="text-sm px-3 py-1 bg-white dark:bg-zinc-950 border border-zinc-200 dark:border-zinc-800 rounded text-zinc-700 dark:text-zinc-300 focus:outline-none focus:ring-2 focus:ring-zinc-400 dark:focus:ring-zinc-600"
+                >
+                  {repos.length === 0 && <option value="">No repos indexed</option>}
+                  {repos.map((r) => (
+                    <option key={r.repo_id} value={r.repo_id}>
+                      {r.repo_id} ({r.chunks} chunks)
+                    </option>
+                  ))}
+                </select>
+                <Button
+                  size="icon"
+                  variant="outline"
+                  onClick={() => setIsDialogOpen(true)}
+                  className="h-8 w-8"
+                >
+                  <Plus className="h-4 w-4" />
+                </Button>
+              </>
+            ) : (
+              <Button
+                size="sm"
+                variant="destructive"
+                onClick={handleCancelAnalysis}
+                className="gap-1.5"
+              >
+                <X className="h-4 w-4" />
+                Cancel
+              </Button>
+            )}
           </div>
         </div>
         {isLoading && (
@@ -133,7 +221,39 @@ export default function App() {
 
       <div className={isLoading ? "h-[calc(100vh-4rem)]" : "h-[calc(100vh-3rem)]"}>
         <ResizablePanelGroup direction="horizontal">
-          <ResizablePanel defaultSize={20} minSize={15} maxSize={30}>
+          {/* Sessions sidebar */}
+          <ResizablePanel
+            defaultSize={isSidebarCollapsed ? 4 : 14}
+            minSize={isSidebarCollapsed ? 4 : 10}
+            maxSize={isSidebarCollapsed ? 4 : 20}
+          >
+            {isLoading ? (
+              <div className="h-full flex flex-col bg-white dark:bg-zinc-950 border-r border-zinc-200 dark:border-zinc-800">
+                <div className="px-3 py-3 border-b border-zinc-200 dark:border-zinc-800">
+                  <Skeleton className="h-4 w-16" />
+                </div>
+                <div className="flex-1 p-3 space-y-2">
+                  {Array.from({ length: 5 }).map((_, i) => (
+                    <Skeleton key={i} className="h-8 w-full" />
+                  ))}
+                </div>
+              </div>
+            ) : (
+              <SessionsSidebar
+                currentRepoId={repoId}
+                onChatSelect={handleChatSelect}
+                onNewChat={handleNewChat}
+                selectedSessionId={sessionId}
+                isCollapsed={isSidebarCollapsed}
+                onToggleCollapse={() => setIsSidebarCollapsed(!isSidebarCollapsed)}
+              />
+            )}
+          </ResizablePanel>
+
+          <ResizableHandle withHandle />
+
+          {/* File explorer */}
+          <ResizablePanel defaultSize={17} minSize={12} maxSize={25}>
             {isLoading ? (
               <FileExplorerSkeleton />
             ) : (
@@ -147,17 +267,28 @@ export default function App() {
 
           <ResizableHandle withHandle />
 
-          <ResizablePanel defaultSize={50} minSize={30}>
-            {isLoading ? <ChatPanelSkeleton /> : <ChatPanel repoId={repoId} />}
+          {/* Chat */}
+          <ResizablePanel defaultSize={42} minSize={30}>
+            {isLoading ? (
+              <ChatPanelSkeleton />
+            ) : (
+              <ChatPanel
+                repoId={repoId}
+                sessionId={sessionId}
+                onSessionCreated={handleSessionCreated}
+                onFileClick={setSelectedFile}
+              />
+            )}
           </ResizablePanel>
 
           <ResizableHandle withHandle />
 
-          <ResizablePanel defaultSize={30} minSize={20} maxSize={40}>
+          {/* Context */}
+          <ResizablePanel defaultSize={25} minSize={18} maxSize={35}>
             {isLoading ? (
               <ContextPanelSkeleton />
             ) : (
-              <ContextPanel repoId={repoId} selectedFile={selectedFile} />
+              <ContextPanel repoId={repoId} selectedFile={selectedFile} onFileClick={setSelectedFile} />
             )}
           </ResizablePanel>
         </ResizablePanelGroup>
@@ -167,6 +298,15 @@ export default function App() {
         open={isDialogOpen}
         onOpenChange={setIsDialogOpen}
         onSubmit={handleAddRepo}
+      />
+
+      <CommandPalette
+        open={commandOpen}
+        onOpenChange={setCommandOpen}
+        currentRepoId={repoId}
+        onFileSelect={setSelectedFile}
+        onRepoSelect={handleRepoChange}
+        onSessionSelect={handleChatSelect}
       />
     </div>
   );

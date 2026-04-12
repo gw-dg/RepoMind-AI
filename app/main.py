@@ -1,11 +1,22 @@
+from contextlib import asynccontextmanager
+
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
 from .api.routes_v1 import router as v1_router
+from .db.engine import create_tables
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    create_tables()
+    yield
+
 
 app = FastAPI(
     title="RepoMind",
     description="AI agent for understanding codebases",
+    lifespan=lifespan,
 )
 
 app.add_middleware(
