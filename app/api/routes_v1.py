@@ -61,41 +61,41 @@ router = APIRouter(prefix="/api/v1", tags=["v1"])
 # Background pipeline worker
 # -------------------------------------------------------
 
-def _run_pipeline_background(repo_id: str, github_url: str) -> None:
+def _run_pipeline_background(repo_id: str, github_url: str, job_id: float) -> None:
     """Full pipeline in a background thread: clone → chunk → embed → graph → summary."""
     try:
         # Step 1: Clone + chunk
-        progress_store.update(repo_id, status="cloning", message="Cloning repository...")
+        progress_store.update(repo_id, job_id, status="cloning", message="Cloning repository...")
         pipeline_result = process_repo(github_url)
 
-        if progress_store.is_cancelled(repo_id):
+        if progress_store.is_cancelled(repo_id, job_id):
             _cleanup_repo(repo_id, pipeline_result.repo_path)
             return
 
         progress_store.update(
-            repo_id,
+            repo_id, job_id,
             status="embedding",
             total_chunks=pipeline_result.total_chunks,
             message=f"Embedding {pipeline_result.total_chunks} chunks...",
         )
 
         # Step 2: Embed + store
-        index_result = index_repo(pipeline_result.repo_name, pipeline_result.chunks)
+        index_result = index_repo(pipeline_result.repo_name, pipeline_result.chunks, job_id=job_id)
 
-        if progress_store.is_cancelled(repo_id):
+        if progress_store.is_cancelled(repo_id, job_id):
             _cleanup_repo(repo_id, pipeline_result.repo_path)
             return
 
         if index_result.errors:
             progress_store.update(
-                repo_id,
+                repo_id, job_id,
                 status="failed",
                 message=f"Embedding failed: {index_result.errors[0][:200]}",
             )
             return
 
         # Step 3: Build + store dependency graph
-        progress_store.update(repo_id, status="storing", message="Building dependency graph...")
+        progress_store.update(repo_id, job_id, status="storing", message="Building dependency graph...")
         try:
             file_paths = []
             for root, dirs, files in os.walk(pipeline_result.repo_path):
@@ -110,12 +110,12 @@ def _run_pipeline_background(repo_id: str, github_url: str) -> None:
         except Exception:
             pass  # Graph failure shouldn't block
 
-        if progress_store.is_cancelled(repo_id):
+        if progress_store.is_cancelled(repo_id, job_id):
             _cleanup_repo(repo_id, pipeline_result.repo_path)
             return
 
         # Step 4: Generate + store repo summary
-        progress_store.update(repo_id, status="storing", message="Generating repo summary...")
+        progress_store.update(repo_id, job_id, status="storing", message="Generating repo summary...")
         try:
             languages = list({
                 LanguageLoader.detect_language(fp) or ""
@@ -128,7 +128,7 @@ def _run_pipeline_background(repo_id: str, github_url: str) -> None:
             pass  # Summary failure shouldn't block
 
         progress_store.update(
-            repo_id,
+            repo_id, job_id,
             status="done",
             indexed_chunks=index_result.indexed_chunks,
             message="Indexing complete",
@@ -137,7 +137,7 @@ def _run_pipeline_background(repo_id: str, github_url: str) -> None:
     except InterruptedError:
         _cleanup_repo(repo_id, f"data/repos/{repo_id}")
     except Exception as e:
-        progress_store.update(repo_id, status="failed", message=str(e)[:300])
+        progress_store.update(repo_id, job_id, status="failed", message=str(e)[:300])
 
 
 def _cleanup_repo(repo_id: str, repo_path: str) -> None:
@@ -168,11 +168,11 @@ def ingest_repo(request: RepoRequest):
         )
 
     # Create progress entry and start background thread
-    progress_store.create(repo_id)
+    job_id = progress_store.create(repo_id)
 
     thread = threading.Thread(
         target=_run_pipeline_background,
-        args=(repo_id, request.github_url),
+        args=(repo_id, request.github_url, job_id),
         daemon=True,
     )
     thread.start()
@@ -200,6 +200,9 @@ def get_status(repo_id: str):
             progress=job.progress,
             total_chunks=job.total_chunks,
             indexed_chunks=job.indexed_chunks,
+            total_batches=job.total_batches,
+            current_batch=job.current_batch,
+            eta_seconds=job.eta_seconds,
             message=job.message,
         )
 

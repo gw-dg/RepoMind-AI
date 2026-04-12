@@ -38,6 +38,9 @@ export interface RepoStatus {
   progress: number;
   total_chunks: number;
   indexed_chunks: number;
+  total_batches: number;
+  current_batch: number;
+  eta_seconds: number;
   message: string;
 }
 

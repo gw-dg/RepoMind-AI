@@ -19,6 +19,9 @@ class RepoStatusResponse(BaseModel):
     progress: int  # 0-100
     total_chunks: int
     indexed_chunks: int
+    total_batches: int = 0
+    current_batch: int = 0
+    eta_seconds: float = 0
     message: str
 
 

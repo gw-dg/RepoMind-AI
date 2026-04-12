@@ -25,6 +25,7 @@ export default function App() {
   const [isLoading, setIsLoading] = useState(false);
   const [loadingProgress, setLoadingProgress] = useState(0);
   const [loadingMessage, setLoadingMessage] = useState("");
+  const [loadingEta, setLoadingEta] = useState(0);
   const [pendingRepoName, setPendingRepoName] = useState("");
   const [isSidebarCollapsed, setIsSidebarCollapsed] = useState(false);
   const [commandOpen, setCommandOpen] = useState(false);
@@ -69,6 +70,7 @@ export default function App() {
         const status = await fetchStatus(pendingRepoName);
         setLoadingProgress(status.progress);
         setLoadingMessage(status.message);
+        setLoadingEta(status.eta_seconds || 0);
 
         if (status.status === "done") {
           setIsLoading(false);
@@ -82,6 +84,7 @@ export default function App() {
           setTimeout(() => {
             setLoadingProgress(0);
             setLoadingMessage("");
+            setLoadingEta(0);
           }, 500);
         } else if (status.status === "failed") {
           setIsLoading(false);
@@ -212,9 +215,16 @@ export default function App() {
         {isLoading && (
           <div className="px-4 pb-2 space-y-1">
             <Progress value={Math.max(loadingProgress, 5)} className="h-1" />
-            {loadingMessage && (
-              <p className="text-xs text-zinc-500">{loadingMessage}</p>
-            )}
+            <div className="flex items-center justify-between">
+              {loadingMessage && (
+                <p className="text-xs text-zinc-500">{loadingMessage}</p>
+              )}
+              {loadingEta > 0 && (
+                <p className="text-xs text-zinc-400">
+                  ETA: {loadingEta >= 60 ? `${Math.floor(loadingEta / 60)}m ${Math.floor(loadingEta % 60)}s` : `${Math.floor(loadingEta)}s`}
+                </p>
+              )}
+            </div>
           </div>
         )}
       </header>

@@ -35,6 +35,7 @@ def index_chunks(
     chunks: list[Chunk],
     repo_id: str,
     collection_name: str | None = None,
+    job_id: float | None = None,
 ) -> IndexResult:
     """
     Embed and store chunks in Qdrant.
@@ -68,7 +69,7 @@ def index_chunks(
     # Embed all chunk texts
     texts = [chunk.text for chunk in chunks]
     try:
-        vectors = embed_texts(texts, repo_id=repo_id)
+        vectors = embed_texts(texts, repo_id=repo_id, job_id=job_id)
     except Exception as e:
         return IndexResult(
             repo_id=repo_id,
@@ -103,6 +104,7 @@ def index_chunks(
 def index_repo(
     repo_id: str,
     chunks: list[Chunk],
+    job_id: float | None = None,
 ) -> IndexResult:
     """
     High-level: index a repo's chunks.
@@ -114,4 +116,4 @@ def index_repo(
     Returns:
         IndexResult.
     """
-    return index_chunks(chunks, repo_id)
+    return index_chunks(chunks, repo_id, job_id=job_id)

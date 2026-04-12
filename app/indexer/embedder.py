@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import logging
 import os
+import time
 
 import litellm
 
@@ -48,7 +49,11 @@ def _is_local_model() -> bool:
 # Local embedding (Ollama) — no rate limits, no API keys
 # -------------------------------------------------------
 
-def _embed_texts_local(texts: list[str], repo_id: str | None = None) -> list[list[float]]:
+def _embed_texts_local(
+    texts: list[str],
+    repo_id: str | None = None,
+    job_id: float | None = None,
+) -> list[list[float]]:
     """Embed texts using a local Ollama model. No rate limiting needed."""
     from .progress import progress_store
 
@@ -57,25 +62,44 @@ def _embed_texts_local(texts: list[str], repo_id: str | None = None) -> list[lis
 
     batch_size = settings.embedding_batch_size
     total_batches = (len(texts) + batch_size - 1) // batch_size
+    batch_times: list[float] = []
+
+    # Report total batches
+    if repo_id and job_id:
+        progress_store.update(repo_id, job_id, total_batches=total_batches, current_batch=0)
 
     for batch_idx, i in enumerate(range(0, len(texts), batch_size)):
-        # Check for cancellation
-        if repo_id and progress_store.is_cancelled(repo_id):
+        # Check for cancellation before each batch
+        if repo_id and job_id and progress_store.is_cancelled(repo_id, job_id):
             raise InterruptedError(f"Indexing cancelled for {repo_id}")
 
         batch = texts[i : i + batch_size]
         logger.info(f"Embedding batch {batch_idx + 1}/{total_batches} ({len(batch)} texts) [local]")
 
+        batch_start = time.time()
         response = litellm.embedding(
             model=settings.embedding_model,
             input=batch,
         )
         for item in response.data:
             vectors.append(item["embedding"])
+        batch_elapsed = time.time() - batch_start
+        batch_times.append(batch_elapsed)
 
-        # Update progress
-        if repo_id:
-            progress_store.update(repo_id, indexed_chunks=len(vectors))
+        # Update progress with batch info + ETA
+        if repo_id and job_id:
+            avg_time = sum(batch_times) / len(batch_times)
+            remaining = total_batches - (batch_idx + 1)
+            eta = remaining * avg_time
+            eta_str = f"{int(eta // 60)}m {int(eta % 60)}s" if eta >= 60 else f"{int(eta)}s"
+
+            progress_store.update(
+                repo_id, job_id,
+                indexed_chunks=len(vectors),
+                current_batch=batch_idx + 1,
+                batch_time_avg=avg_time,
+                message=f"Embedding batch {batch_idx + 1}/{total_batches} — ETA: {eta_str}",
+            )
 
     return vectors
 
@@ -136,20 +160,21 @@ def _embed_texts_local(texts: list[str], repo_id: str | None = None) -> list[lis
 # Public API — auto-selects local or cloud
 # -------------------------------------------------------
 
-def embed_texts(texts: list[str], repo_id: str | None = None) -> list[list[float]]:
+def embed_texts(
+    texts: list[str],
+    repo_id: str | None = None,
+    job_id: float | None = None,
+) -> list[list[float]]:
     """
     Embed a list of texts using the configured model.
     Automatically selects local (Ollama) or cloud (Gemini) path.
     """
     if _is_local_model():
-        return _embed_texts_local(texts, repo_id=repo_id)
-
-    # Cloud path (currently commented out — uncomment _embed_texts_cloud to use)
-    # return _embed_texts_cloud(texts)
+        return _embed_texts_local(texts, repo_id=repo_id, job_id=job_id)
 
     # Fallback: use local-style call (no rate limiting)
     _ensure_api_keys()
-    return _embed_texts_local(texts, repo_id=repo_id)
+    return _embed_texts_local(texts, repo_id=repo_id, job_id=job_id)
 
 
 def embed_single(text: str) -> list[float]:
