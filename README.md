@@ -4,7 +4,7 @@
 
 RepoMind goes beyond surface-level code reading. It parses repositories into AST-based semantic chunks, builds dependency graphs, generates AI summaries, and provides an agentic RAG system that can reason across files to answer complex questions about any codebase.
 
-<video src="demo.mp4" autoplay loop muted playsinline width="100%"></video>
+![RepoMind Demo](demo.gif)
 
 ## What Makes It Different
 
