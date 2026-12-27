@@ -1,4 +1,8 @@
-const BASE_URL = "http://localhost:8000/api/v1";
+const BASE_URL = (typeof import.meta !== "undefined" && import.meta.env?.VITE_API_BASE_URL) || "http://localhost:8000/api/v1";
+
+function encodePathSegments(filePath: string): string {
+  return filePath.split("/").map(encodeURIComponent).join("/");
+}
 
 async function fetchJson<T>(path: string, init?: RequestInit): Promise<T> {
   const res = await fetch(`${BASE_URL}${path}`, init);
@@ -84,17 +88,17 @@ export function fetchRepos(): Promise<{ repos: Repo[] }> {
 // --- Tree & Graph ---
 
 export function fetchTreeList(repoId: string): Promise<{ repo_id: string; tree: TreeNode[] }> {
-  return fetchJson(`/treelist/${repoId}`);
+  return fetchJson(`/treelist/${encodeURIComponent(repoId)}`);
 }
 
 export function fetchGraph(repoId: string): Promise<{ repo_id: string; nodes: number; edges: number; graph: GraphEdge[] }> {
-  return fetchJson(`/graph/${repoId}`);
+  return fetchJson(`/graph/${encodeURIComponent(repoId)}`);
 }
 
 // --- File ---
 
 export function fetchFile(repoId: string, filePath: string): Promise<FileData> {
-  return fetchJson(`/file/${repoId}/${filePath}`);
+  return fetchJson(`/file/${encodeURIComponent(repoId)}/${encodePathSegments(filePath)}`);
 }
 
 export interface FileSummary {
@@ -106,13 +110,13 @@ export interface FileSummary {
 }
 
 export function fetchFileSummary(repoId: string, filePath: string): Promise<FileSummary> {
-  return fetchJson(`/summary/${repoId}/file?file_path=${encodeURIComponent(filePath)}`);
+  return fetchJson(`/summary/${encodeURIComponent(repoId)}/file?file_path=${encodeURIComponent(filePath)}`);
 }
 
 // --- Indexing ---
 
 export function fetchStatus(repoId: string): Promise<RepoStatus> {
-  return fetchJson(`/status/${repoId}`);
+  return fetchJson(`/status/${encodeURIComponent(repoId)}`);
 }
 
 export function ingestRepo(githubUrl: string): Promise<{ repo_id: string; status: string; message: string }> {
@@ -124,21 +128,21 @@ export function ingestRepo(githubUrl: string): Promise<{ repo_id: string; status
 }
 
 export function cancelRepo(repoId: string): Promise<{ repo_id: string; status: string; message: string }> {
-  return fetchJson(`/cancel/${repoId}`, { method: "POST" });
+  return fetchJson(`/cancel/${encodeURIComponent(repoId)}`, { method: "POST" });
 }
 
 // --- Sessions ---
 
 export function fetchSessions(repoId: string): Promise<{ sessions: SessionItem[] }> {
-  return fetchJson(`/sessions/${repoId}`);
+  return fetchJson(`/sessions/${encodeURIComponent(repoId)}`);
 }
 
 export function fetchSessionMessages(repoId: string, sessionId: string): Promise<{ session: SessionItem; messages: MessageItem[] }> {
-  return fetchJson(`/sessions/${repoId}/${sessionId}`);
+  return fetchJson(`/sessions/${encodeURIComponent(repoId)}/${encodeURIComponent(sessionId)}`);
 }
 
 export function deleteSession(repoId: string, sessionId: string): Promise<{ status: string }> {
-  return fetchJson(`/sessions/${repoId}/${sessionId}`, { method: "DELETE" });
+  return fetchJson(`/sessions/${encodeURIComponent(repoId)}/${encodeURIComponent(sessionId)}`, { method: "DELETE" });
 }
 
 // --- Chat SSE ---
@@ -147,6 +151,7 @@ export async function* streamChat(
   repoId: string,
   question: string,
   sessionId?: string | null,
+  signal?: AbortSignal,
 ): AsyncGenerator<ChatEvent> {
   const res = await fetch(`${BASE_URL}/chat`, {
     method: "POST",
@@ -156,10 +161,12 @@ export async function* streamChat(
       question,
       session_id: sessionId || null,
     }),
+    signal,
   });
 
   if (!res.ok || !res.body) {
-    throw new Error("Chat request failed");
+    const err = await res.json().catch(() => ({ detail: res.statusText }));
+    throw new Error(err.detail || "Chat request failed");
   }
 
   const reader = res.body.getReader();
@@ -172,19 +179,20 @@ export async function* streamChat(
 
     buffer += decoder.decode(value, { stream: true });
 
-    const events = buffer.split("\n\n");
+    const events = buffer.split(/\r?\n\r?\n/);
     buffer = events.pop() || "";
 
     for (const eventBlock of events) {
       if (!eventBlock.trim()) continue;
 
-      let data = "";
-      for (const line of eventBlock.split("\n")) {
-        if (line.startsWith("data: ")) {
-          data = line.substring(6).trim();
+      const dataLines: string[] = [];
+      for (const line of eventBlock.split(/\r?\n/)) {
+        if (line.startsWith("data:")) {
+          dataLines.push(line.slice(5).trimStart());
         }
       }
 
+      const data = dataLines.join("\n").trim();
       if (data) {
         try {
           let parsed = JSON.parse(data);

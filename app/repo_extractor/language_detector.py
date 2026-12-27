@@ -35,7 +35,6 @@ def detect_language(files):
         ".cjs": "javascript",
 
         ".ts": "typescript",
-        ".tsx": "typescript",
         ".jsx": "javascript-react",
         ".tsx": "typescript-react",
 
@@ -163,7 +162,6 @@ def get_language_for_file(file_path):
         ".cjs": "javascript",
 
         ".ts": "typescript",
-        ".tsx": "typescript",
         ".jsx": "javascript-react",
         ".tsx": "typescript-react",
 

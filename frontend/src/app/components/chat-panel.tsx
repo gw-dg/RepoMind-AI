@@ -8,9 +8,7 @@ import rehypeHighlight from "rehype-highlight";
 import "highlight.js/styles/github-dark.css";
 import { Badge } from "./ui/badge";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "./ui/collapsible";
-import { fetchSessionMessages } from "../lib/api";
-
-const BASE_URL = "http://localhost:8000/api/v1";
+import { fetchSessionMessages, streamChat } from "../lib/api";
 
 interface ToolCall {
   name: string;
@@ -56,23 +54,34 @@ interface ChatPanelProps {
   sessionId: string | null;
   onSessionCreated: (sessionId: string) => void;
   onFileClick?: (path: string) => void;
+  knownFiles?: Set<string>;
 }
 
 const FILE_PATH_RE = /^[\w\-./]+\.\w{1,10}$/;
 
-function isFilePath(text: string): boolean {
-  const trimmed = text.trim();
-  return FILE_PATH_RE.test(trimmed) && (trimmed.includes("/") || trimmed.includes("."));
+function isValidKnownFilePath(text: string, knownFiles?: Set<string>): boolean {
+  const trimmed = text.trim().replace(/\\/g, "/");
+  if (knownFiles && knownFiles.size > 0) {
+    return knownFiles.has(trimmed);
+  }
+  return FILE_PATH_RE.test(trimmed) && trimmed.includes("/");
 }
 
-export function ChatPanel({ repoId, sessionId, onSessionCreated, onFileClick }: ChatPanelProps) {
+export function ChatPanel({ repoId, sessionId, onSessionCreated, onFileClick, knownFiles }: ChatPanelProps) {
   const [messages, setMessages] = useState<Message[]>([]);
   const [input, setInput] = useState("");
   const [isLoading, setIsLoading] = useState(false);
   const scrollRef = useRef<HTMLDivElement>(null);
   const botMessageIdRef = useRef<string | null>(null);
+  const abortControllerRef = useRef<AbortController | null>(null);
   const currentSessionId = useRef<string | null>(sessionId);
   const queryClient = useQueryClient();
+
+  useEffect(() => {
+    return () => {
+      abortControllerRef.current?.abort();
+    };
+  }, []);
 
   // Keep ref in sync
   useEffect(() => {
@@ -132,91 +141,49 @@ export function ChatPanel({ repoId, sessionId, onSessionCreated, onFileClick }: 
     setMessages((prev) => [...prev, userMsg, botMsg]);
     setIsLoading(true);
     botMessageIdRef.current = botMsgId;
+    abortControllerRef.current?.abort();
+    const controller = new AbortController();
+    abortControllerRef.current = controller;
 
     try {
-      const response = await fetch(`${BASE_URL}/chat`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          repo_id: repoId,
-          question,
-          session_id: currentSessionId.current,
-        }),
-      });
-
-      if (!response.ok || !response.body) {
-        throw new Error("Chat request failed");
-      }
-
-      const reader = response.body.getReader();
-      const decoder = new TextDecoder();
-      let buffer = "";
       const toolCalls: ToolCall[] = [];
       let answer = "";
 
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-
-        buffer += decoder.decode(value, { stream: true });
-        const events = buffer.split("\n\n");
-        buffer = events.pop() || "";
-
-        for (const eventBlock of events) {
-          if (!eventBlock.trim()) continue;
-
-          let data = "";
-          for (const line of eventBlock.split("\n")) {
-            if (line.startsWith("data: ")) {
-              data = line.substring(6).trim();
-            }
-          }
-
-          if (!data) continue;
-
-          try {
-            let parsed = JSON.parse(data);
-            if (typeof parsed === "string") parsed = JSON.parse(parsed);
-
-            if (parsed.type === "session_created") {
-              // New session created — update parent
-              currentSessionId.current = parsed.session_id;
-              onSessionCreated(parsed.session_id);
-              queryClient.invalidateQueries({ queryKey: ["sessions", repoId] });
-            } else if (parsed.type === "tool_call") {
-              toolCalls.push({
-                name: parsed.tool || "unknown",
-                args: parsed.args ? JSON.stringify(parsed.args) : undefined,
-              });
-              setMessages((prev) =>
-                prev.map((msg) =>
-                  msg.id === botMsgId
-                    ? { ...msg, content: "Thinking...", toolCalls: [...toolCalls] }
-                    : msg
-                )
-              );
-            } else if (parsed.type === "answer") {
-              answer = parsed.content || "";
-              setMessages((prev) =>
-                prev.map((msg) =>
-                  msg.id === botMsgId
-                    ? { ...msg, content: answer, toolCalls: toolCalls.length > 0 ? [...toolCalls] : undefined }
-                    : msg
-                )
-              );
-            } else if (parsed.type === "error") {
-              if (!answer) {
-                setMessages((prev) =>
-                  prev.map((msg) =>
-                    msg.id === botMsgId
-                      ? { ...msg, content: `Error: ${parsed.content}` }
-                      : msg
-                  )
-                );
-              }
-            }
-          } catch {
-            // skip
+      for await (const parsed of streamChat(repoId, question, currentSessionId.current, controller.signal)) {
+        if (parsed.type === "session_created" && parsed.session_id) {
+          currentSessionId.current = parsed.session_id;
+          onSessionCreated(parsed.session_id);
+          queryClient.invalidateQueries({ queryKey: ["sessions", repoId] });
+        } else if (parsed.type === "tool_call") {
+          toolCalls.push({
+            name: parsed.tool || "unknown",
+            args: parsed.args ? JSON.stringify(parsed.args) : undefined,
+          });
+          setMessages((prev) =>
+            prev.map((msg) =>
+              msg.id === botMsgId
+                ? { ...msg, toolCalls: [...toolCalls] }
+                : msg
+            )
+          );
+        } else if (parsed.type === "answer") {
+          answer = parsed.content || "";
+          setMessages((prev) =>
+            prev.map((msg) =>
+              msg.id === botMsgId
+                ? { ...msg, content: answer, toolCalls: toolCalls.length > 0 ? [...toolCalls] : undefined }
+                : msg
+            )
+          );
+        } else if (parsed.type === "error") {
+          if (!answer) {
+            setMessages((prev) =>
+              prev.map((msg) =>
+                msg.id === botMsgId
+                  ? { ...msg, content: `Error: ${parsed.content}` }
+                  : msg
+              )
+            );
           }
         }
       }
@@ -231,6 +198,9 @@ export function ChatPanel({ repoId, sessionId, onSessionCreated, onFileClick }: 
         );
       }
     } catch (err) {
+      if (err instanceof DOMException && err.name === "AbortError") {
+        return;
+      }
       const errorMsg = err instanceof Error ? err.message : "Unknown error";
       toast.error(`Chat error: ${errorMsg}`);
       setMessages((prev) =>
@@ -243,6 +213,9 @@ export function ChatPanel({ repoId, sessionId, onSessionCreated, onFileClick }: 
     } finally {
       setIsLoading(false);
       botMessageIdRef.current = null;
+      if (abortControllerRef.current === controller) {
+        abortControllerRef.current = null;
+      }
     }
   };
 
@@ -280,11 +253,11 @@ export function ChatPanel({ repoId, sessionId, onSessionCreated, onFileClick }: 
                           const isInline = !className;
                           const text = String(children).replace(/\n$/, "");
 
-                          if (isInline && isFilePath(text)) {
+                          if (isInline && isValidKnownFilePath(text, knownFiles)) {
                             return (
                               <code
                                 className="px-1.5 py-0.5 bg-blue-50 dark:bg-blue-950 rounded text-xs font-mono text-blue-600 dark:text-blue-400 cursor-pointer hover:underline hover:bg-blue-100 dark:hover:bg-blue-900 transition-colors"
-                                onClick={() => onFileClick?.(text)}
+                                onClick={() => onFileClick?.(text.trim().replace(/\\/g, "/"))}
                                 title={`Open ${text}`}
                                 {...props}
                               >

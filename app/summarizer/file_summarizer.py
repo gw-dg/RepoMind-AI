@@ -78,6 +78,7 @@ def summarize_file(
     if settings.groq_api_key:
         os.environ["GROQ_API_KEY"] = settings.groq_api_key
 
+    file_path = file_path.replace("\\", "/")
     context = _build_file_context(file_path, chunks, graph)
     language = chunks[0].language if chunks else "unknown"
 

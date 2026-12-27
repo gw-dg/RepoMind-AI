@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useState, useEffect } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { ChevronRight, ChevronDown, MessageSquare, Plus, Trash2, PanelLeftClose, PanelLeft } from "lucide-react";
 import { cn } from "./ui/utils";
@@ -14,10 +14,11 @@ interface RepoGroupProps {
   onToggle: () => void;
   onChatSelect: (repoId: string, sessionId: string) => void;
   onNewChat: (repoId: string) => void;
+  onSessionDeleted?: (repoId: string, sessionId: string) => void;
   selectedSessionId?: string | null;
 }
 
-function RepoGroup({ repo, isExpanded, onToggle, onChatSelect, onNewChat, selectedSessionId }: RepoGroupProps) {
+function RepoGroup({ repo, isExpanded, onToggle, onChatSelect, onNewChat, onSessionDeleted, selectedSessionId }: RepoGroupProps) {
   const queryClient = useQueryClient();
 
   const { data: sessionsData } = useQuery({
@@ -31,6 +32,7 @@ function RepoGroup({ repo, isExpanded, onToggle, onChatSelect, onNewChat, select
     try {
       await deleteSession(repo.repo_id, sessionId);
       queryClient.invalidateQueries({ queryKey: ["sessions", repo.repo_id] });
+      onSessionDeleted?.(repo.repo_id, sessionId);
       toast.success("Session deleted");
     } catch {
       toast.error("Failed to delete session");
@@ -158,6 +160,7 @@ interface SessionsSidebarProps {
   currentRepoId: string;
   onChatSelect: (repoId: string, sessionId: string) => void;
   onNewChat: (repoId?: string) => void;
+  onSessionDeleted?: (repoId: string, sessionId: string) => void;
   selectedSessionId?: string | null;
   isCollapsed: boolean;
   onToggleCollapse: () => void;
@@ -167,6 +170,7 @@ export function SessionsSidebar({
   currentRepoId,
   onChatSelect,
   onNewChat,
+  onSessionDeleted,
   selectedSessionId,
   isCollapsed,
   onToggleCollapse,
@@ -192,10 +196,15 @@ export function SessionsSidebar({
     });
   };
 
-  // Auto-expand current repo
-  if (currentRepoId && !expandedRepos.has(currentRepoId)) {
-    setExpandedRepos((prev) => new Set(prev).add(currentRepoId));
-  }
+  // Auto-expand current repo when it changes
+  useEffect(() => {
+    if (currentRepoId) {
+      setExpandedRepos((prev) => {
+        if (prev.has(currentRepoId)) return prev;
+        return new Set(prev).add(currentRepoId);
+      });
+    }
+  }, [currentRepoId]);
 
   if (isCollapsed) {
     return (
@@ -248,6 +257,7 @@ export function SessionsSidebar({
               onNewChat={(rid) => {
                 onNewChat(rid);
               }}
+              onSessionDeleted={onSessionDeleted}
               selectedSessionId={selectedSessionId}
             />
           ))}
@@ -258,9 +268,10 @@ export function SessionsSidebar({
 }
 
 function formatTimeAgo(dateStr: string): string {
+  const normalized = /(?:Z|[+-]\d{2}:\d{2})$/.test(dateStr) ? dateStr : `${dateStr}Z`;
   const now = Date.now();
-  const then = new Date(dateStr).getTime();
-  const diffMs = now - then;
+  const then = new Date(normalized).getTime();
+  const diffMs = Math.max(0, now - then);
   const diffMin = Math.floor(diffMs / 60000);
   const diffHr = Math.floor(diffMin / 60);
   const diffDay = Math.floor(diffHr / 24);

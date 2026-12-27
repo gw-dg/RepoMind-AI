@@ -20,6 +20,7 @@ class AgentState(TypedDict):
     tool_calls: list[dict]
     final_answer: str
     iteration: int
+    on_tool_call: Any
 
 
 class AgentResponse(BaseModel):

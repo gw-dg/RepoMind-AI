@@ -8,7 +8,7 @@ from __future__ import annotations
 import json
 
 from ..graph.models import DependencyGraph
-from ..indexer.store import get_special_chunk
+from ..indexer.store import get_chunks_by_file, get_special_chunk
 from ..retriever.retriever import retrieve
 
 
@@ -67,6 +67,7 @@ def get_repo_summary(repo_id: str) -> str:
 
 def get_file_summary(repo_id: str, file_path: str) -> str:
     """Get a summary for a specific file."""
+    file_path = file_path.replace("\\", "/")
     cache_name = f"file_summary:{file_path}"
     stored = get_special_chunk(repo_id, "file_summary", name=cache_name)
     if stored and stored.get("text"):
@@ -78,7 +79,7 @@ def get_file_summary(repo_id: str, file_path: str) -> str:
 
     results = retrieve(query=f"file overview {file_path}", repo_id=repo_id, top_k=3)
     for r in results:
-        if r.file_path == file_path and r.element_type == "file_overview":
+        if r.file_path.replace("\\", "/") == file_path and r.element_type == "file_overview":
             return r.text
 
     return f"No summary found for {file_path}."
@@ -86,17 +87,19 @@ def get_file_summary(repo_id: str, file_path: str) -> str:
 
 def get_file_chunks(repo_id: str, file_path: str) -> str:
     """Get ALL chunks for a specific file — shows complete file structure."""
-    results = retrieve(query=f"file {file_path}", repo_id=repo_id, top_k=20)
-    file_results = [r for r in results if r.file_path == file_path]
+    file_path = file_path.replace("\\", "/")
+    file_results = get_chunks_by_file(repo_id, file_path)
 
     if not file_results:
         return f"No chunks found for {file_path}."
 
     output = []
     for r in file_results:
-        parent_str = f" inside {r.parent}" if r.parent else ""
+        parent = r.get("parent")
+        parent_str = f" inside {parent}" if parent else ""
         output.append(
-            f"[{r.element_type}] {r.name} (L{r.start_line}-{r.end_line}){parent_str}\n{r.text}"
+            f"[{r.get('element_type', '')}] {r.get('name', '')} "
+            f"(L{r.get('start_line', 0)}-{r.get('end_line', 0)}){parent_str}\n{r.get('text', '')}"
         )
     return "\n\n---\n\n".join(output)
 
@@ -107,8 +110,7 @@ def list_files(repo_id: str) -> str:
     if stored and stored.get("text"):
         data = json.loads(stored["text"])
         nodes = data.get("nodes", [])
-        # Filter to actual code files (not __pycache__, .git, etc.)
-        files = sorted([n for n in nodes if "." in n.split("/")[-1]])
+        files = sorted({n.replace("\\", "/") for n in nodes if n and n.strip()})
         return f"Files ({len(files)}):\n" + "\n".join(f"  {f}" for f in files)
 
     return "No file list available."
@@ -116,6 +118,7 @@ def list_files(repo_id: str) -> str:
 
 def get_dependencies(repo_id: str, file_path: str) -> str:
     """Get what a file imports and who imports it."""
+    file_path = file_path.replace("\\", "/")
     stored = get_special_chunk(repo_id, "dependency_graph")
     if not stored or not stored.get("text"):
         return "No dependency graph available."
@@ -134,6 +137,8 @@ def get_dependencies(repo_id: str, file_path: str) -> str:
 
 def trace_path(repo_id: str, source: str, target: str) -> str:
     """Find the import chain between two files."""
+    source = source.replace("\\", "/")
+    target = target.replace("\\", "/")
     stored = get_special_chunk(repo_id, "dependency_graph")
     if not stored or not stored.get("text"):
         return "No dependency graph available."

@@ -35,11 +35,11 @@ IMPORTS = """
     name: (dotted_name) @import.name) @import.statement
 
 (import_from_statement
-    module_name: (dotted_name)? @import.module
+    module_name: (_)? @import.module
     name: (dotted_name) @import.name) @import.from
 
 (import_from_statement
-    module_name: (dotted_name)? @import.module
+    module_name: (_)? @import.module
     name: (aliased_import) @import.aliased_item) @import.from_aliased
 
 (aliased_import

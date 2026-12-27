@@ -4,17 +4,19 @@ API v1 routes — all endpoints for the frontend.
 
 import json
 import os
+import queue
 import shutil
 import threading
+import uuid
 from pathlib import Path
 
 from fastapi import APIRouter, HTTPException
 from fastapi.sse import EventSourceResponse, ServerSentEvent
 
-import uuid
-
 from ..agent.agent import run_agent
+from ..chunker.chunk_builder import chunk_file
 from ..chunker.language_loader import LanguageLoader
+from ..config.settings import get_settings
 from ..db.engine import get_db
 from ..db.session_store import (
     add_message,
@@ -24,7 +26,6 @@ from ..db.session_store import (
     get_session,
     list_sessions,
 )
-from ..chunker.chunk_builder import chunk_file
 from ..graph.builder import build_graph
 from ..graph.models import DependencyGraph
 from ..indexer.embedder import embed_single
@@ -57,6 +58,47 @@ from .schemas import (
 router = APIRouter(prefix="/api/v1", tags=["v1"])
 
 
+def _get_repo_root(repo_id: str) -> Path:
+    """Resolve and validate the repository directory under settings.clone_path."""
+    if not repo_id or repo_id in {".", ".."} or "/" in repo_id or "\\" in repo_id:
+        raise HTTPException(status_code=400, detail="Invalid repo_id")
+    base = Path(get_settings().clone_path).resolve()
+    repo_root = (base / repo_id).resolve()
+    if not repo_root.is_relative_to(base):
+        raise HTTPException(status_code=400, detail="Invalid repo_id")
+    return repo_root
+
+
+def _resolve_repo_file(repo_id: str, file_path: str) -> tuple[Path, str]:
+    """Resolve a repo-relative file_path safely, blocking traversal and absolute paths."""
+    if not file_path or Path(file_path).is_absolute() or "\x00" in file_path:
+        raise HTTPException(status_code=400, detail="Invalid file path")
+
+    repo_root = _get_repo_root(repo_id)
+    candidate = (repo_root / file_path).resolve()
+    if not candidate.is_relative_to(repo_root) or candidate == repo_root:
+        raise HTTPException(status_code=400, detail="Invalid file path")
+
+    rel_posix = candidate.relative_to(repo_root).as_posix()
+    return candidate, rel_posix
+
+
+def _parse_repo_id(github_url: str) -> str:
+    """Extract and normalize repo_id from a Git URL (stripping .git suffix)."""
+    name = github_url.strip().rstrip("/").split("/")[-1].removesuffix(".git")
+    if not name or name in {".", ".."}:
+        raise HTTPException(status_code=400, detail="Invalid GitHub repository URL")
+    return name
+
+
+def _parse_uuid(value: str, field_name: str = "session_id") -> uuid.UUID:
+    """Parse a UUID string or raise HTTP 400."""
+    try:
+        return uuid.UUID(value)
+    except ValueError:
+        raise HTTPException(status_code=400, detail=f"Invalid {field_name}")
+
+
 # -------------------------------------------------------
 # Background pipeline worker
 # -------------------------------------------------------
@@ -69,7 +111,7 @@ def _run_pipeline_background(repo_id: str, github_url: str, job_id: float) -> No
         pipeline_result = process_repo(github_url)
 
         if progress_store.is_cancelled(repo_id, job_id):
-            _cleanup_repo(repo_id, pipeline_result.repo_path)
+            _cleanup_repo(repo_id, pipeline_result.repo_path, job_id)
             return
 
         progress_store.update(
@@ -83,7 +125,7 @@ def _run_pipeline_background(repo_id: str, github_url: str, job_id: float) -> No
         index_result = index_repo(pipeline_result.repo_name, pipeline_result.chunks, job_id=job_id)
 
         if progress_store.is_cancelled(repo_id, job_id):
-            _cleanup_repo(repo_id, pipeline_result.repo_path)
+            _cleanup_repo(repo_id, pipeline_result.repo_path, job_id)
             return
 
         if index_result.errors:
@@ -111,7 +153,7 @@ def _run_pipeline_background(repo_id: str, github_url: str, job_id: float) -> No
             pass  # Graph failure shouldn't block
 
         if progress_store.is_cancelled(repo_id, job_id):
-            _cleanup_repo(repo_id, pipeline_result.repo_path)
+            _cleanup_repo(repo_id, pipeline_result.repo_path, job_id)
             return
 
         # Step 4: Generate + store repo summary
@@ -135,14 +177,18 @@ def _run_pipeline_background(repo_id: str, github_url: str, job_id: float) -> No
         )
 
     except InterruptedError:
-        _cleanup_repo(repo_id, f"data/repos/{repo_id}")
+        _cleanup_repo(repo_id, str(Path(get_settings().clone_path) / repo_id), job_id)
     except Exception as e:
         progress_store.update(repo_id, job_id, status="failed", message=str(e)[:300])
 
 
-def _cleanup_repo(repo_id: str, repo_path: str) -> None:
+def _cleanup_repo(repo_id: str, repo_path: str, job_id: float | None = None) -> None:
     """Clean up a cancelled/failed repo."""
-    progress_store.update(repo_id, status="cancelled", message="Cancelled by user")
+    if job_id is None:
+        job = progress_store.get(repo_id)
+        job_id = job.job_id if job else None
+    if job_id is not None:
+        progress_store.update(repo_id, job_id, status="cancelled", message="Cancelled by user")
     if collection_exists(repo_id):
         delete_collection(repo_id)
     if os.path.exists(repo_path):
@@ -156,7 +202,7 @@ def _cleanup_repo(repo_id: str, repo_path: str) -> None:
 @router.post("/repo", response_model=RepoResponse)
 def ingest_repo(request: RepoRequest):
     """Start the full pipeline: clone → chunk → embed → graph → summary. Runs in background."""
-    repo_id = request.github_url.rstrip("/").split("/")[-1]
+    repo_id = _parse_repo_id(request.github_url)
 
     # Check if already processing
     existing = progress_store.get(repo_id)
@@ -242,7 +288,7 @@ def cancel_repo(repo_id: str):
         # Not processing — check if indexed, delete if so
         if collection_exists(repo_id):
             delete_collection(repo_id)
-            repo_path = os.path.join("data/repos", repo_id)
+            repo_path = str(Path(get_settings().clone_path) / repo_id)
             if os.path.exists(repo_path):
                 shutil.rmtree(repo_path, ignore_errors=True)
             return CancelResponse(repo_id=repo_id, status="deleted", message="Repo deleted")
@@ -252,7 +298,7 @@ def cancel_repo(repo_id: str):
         return CancelResponse(repo_id=repo_id, status=job.status, message="Already finished")
 
     # Signal cancellation
-    progress_store.update(repo_id, cancel_requested=True)
+    progress_store.update(repo_id, job.job_id, cancel_requested=True)
     return CancelResponse(repo_id=repo_id, status="cancelling", message="Cancel requested")
 
 
@@ -267,15 +313,19 @@ def chat_stream(chat_input: ChatRequest):
     if not collection_exists(chat_input.repo_id):
         raise HTTPException(status_code=404, detail=f"Repo '{chat_input.repo_id}' not found")
 
+    parsed_session_id = (
+        _parse_uuid(chat_input.session_id, "session_id")
+        if chat_input.session_id
+        else None
+    )
+
     def event_stream():
         db = next(get_db())
-        session_id = None
+        session_id = parsed_session_id
 
         try:
             # Create or get session
-            if chat_input.session_id:
-                session_id = uuid.UUID(chat_input.session_id)
-            else:
+            if session_id is None:
                 # Create new session named after first message
                 session = create_session(db, chat_input.repo_id, chat_input.question)
                 session_id = session.id
@@ -293,18 +343,44 @@ def chat_stream(chat_input: ChatRequest):
             # Save user message
             add_message(db, session_id, "user", chat_input.question)
 
-            # Run agent
-            response = run_agent(chat_input.repo_id, chat_input.question, session_id=str(session_id) if session_id else None)
+            # Run agent in worker thread and stream tool_call events as they happen
+            event_q: queue.Queue[tuple[str, object]] = queue.Queue()
 
-            for tc in response.tool_calls:
-                yield ServerSentEvent(
-                    data=json.dumps({
-                        "type": "tool_call",
-                        "tool": tc.tool,
-                        "args": tc.args,
-                    }),
-                    event="tool_call",
-                )
+            def _on_tool_call(tc_info: dict) -> None:
+                event_q.put(("tool_call", tc_info))
+
+            def _worker() -> None:
+                try:
+                    resp = run_agent(
+                        chat_input.repo_id,
+                        chat_input.question,
+                        session_id=str(session_id) if session_id else None,
+                        on_tool_call=_on_tool_call,
+                    )
+                    event_q.put(("done", resp))
+                except Exception as exc:
+                    event_q.put(("error", exc))
+
+            threading.Thread(target=_worker, daemon=True).start()
+
+            response = None
+            while True:
+                kind, payload = event_q.get()
+                if kind == "tool_call":
+                    tc_info = payload  # type: ignore[assignment]
+                    yield ServerSentEvent(
+                        data=json.dumps({
+                            "type": "tool_call",
+                            "tool": tc_info["tool"],  # type: ignore[index]
+                            "args": tc_info["args"],  # type: ignore[index]
+                        }),
+                        event="tool_call",
+                    )
+                elif kind == "done":
+                    response = payload  # type: ignore[assignment]
+                    break
+                elif kind == "error":
+                    raise payload  # type: ignore[misc]
 
             yield ServerSentEvent(
                 data=json.dumps({
@@ -383,11 +459,11 @@ def _set_paths(nodes: list[TreeNode], prefix: str = "") -> None:
 @router.get("/treelist/{repo_id}", response_model=TreeResponse)
 def get_treelist(repo_id: str):
     """Get the file tree for a repo."""
-    repo_path = os.path.join("data/repos", repo_id)
-    if not os.path.exists(repo_path):
+    repo_path = _get_repo_root(repo_id)
+    if not repo_path.exists():
         raise HTTPException(status_code=404, detail=f"Repo '{repo_id}' not found on disk")
 
-    tree = _build_tree(repo_path)
+    tree = _build_tree(str(repo_path))
     _set_paths(tree)
 
     return TreeResponse(repo_id=repo_id, tree=tree)
@@ -424,11 +500,10 @@ def get_graph(repo_id: str):
 @router.get("/file/{repo_id}/{file_path:path}", response_model=FileResponse)
 def get_file(repo_id: str, file_path: str):
     """Get file content + dependencies for the context panel."""
-    repo_root = os.path.join("data/repos", repo_id)
-    full_path = os.path.join(repo_root, file_path)
+    full_path, rel_posix = _resolve_repo_file(repo_id, file_path)
 
-    if not os.path.exists(full_path):
-        raise HTTPException(status_code=404, detail=f"File '{file_path}' not found")
+    if not full_path.is_file():
+        raise HTTPException(status_code=404, detail=f"File '{rel_posix}' not found")
 
     # Read file content
     try:
@@ -438,7 +513,7 @@ def get_file(repo_id: str, file_path: str):
         raise HTTPException(status_code=500, detail=f"Failed to read file: {e}")
 
     # Detect language
-    language = LanguageLoader.detect_language(file_path) or "text"
+    language = LanguageLoader.detect_language(rel_posix) or "text"
     lines = content.count("\n") + 1
 
     # Get dependencies from stored graph
@@ -449,11 +524,11 @@ def get_file(repo_id: str, file_path: str):
     if stored and stored.get("text"):
         graph_data = json.loads(stored["text"])
         graph = DependencyGraph(**graph_data)
-        dependencies = graph.adjacency.get(file_path, [])
-        dependents = graph.reverse.get(file_path, [])
+        dependencies = graph.adjacency.get(rel_posix, [])
+        dependents = graph.reverse.get(rel_posix, [])
 
     return FileResponse(
-        file_path=file_path,
+        file_path=rel_posix,
         language=language,
         content=content,
         lines=lines,
@@ -520,9 +595,10 @@ def get_sessions(repo_id: str):
 @router.get("/sessions/{repo_id}/{session_id}", response_model=SessionDetailResponse)
 def get_session_detail(repo_id: str, session_id: str):
     """Get a session with all its messages."""
+    parsed_id = _parse_uuid(session_id, "session_id")
     db = next(get_db())
     try:
-        session = get_session(db, uuid.UUID(session_id))
+        session = get_session(db, parsed_id)
         if not session or session.repo_id != repo_id:
             raise HTTPException(status_code=404, detail="Session not found")
 
@@ -558,9 +634,10 @@ def get_session_detail(repo_id: str, session_id: str):
 @router.delete("/sessions/{repo_id}/{session_id}")
 def delete_session_endpoint(repo_id: str, session_id: str):
     """Delete a chat session and its messages."""
+    parsed_id = _parse_uuid(session_id, "session_id")
     db = next(get_db())
     try:
-        success = delete_session(db, uuid.UUID(session_id))
+        success = delete_session(db, parsed_id)
         if not success:
             raise HTTPException(status_code=404, detail="Session not found")
         return {"status": "deleted"}
@@ -577,26 +654,26 @@ def get_file_summary_endpoint(repo_id: str, file_path: str):
     """Get AI summary for a specific file. Lazy-cached in Qdrant."""
     from ..summarizer.file_summarizer import summarize_file
 
+    full_path, rel_posix = _resolve_repo_file(repo_id, file_path)
+
     # 1. Check Qdrant cache
-    cache_name = f"file_summary:{file_path}"
+    cache_name = f"file_summary:{rel_posix}"
     stored = get_special_chunk(repo_id, "file_summary", name=cache_name)
     if stored and stored.get("text"):
         return json.loads(stored["text"])
 
     # 2. Not cached — generate it
-    repo_root = os.path.join("data/repos", repo_id)
-    full_path = os.path.join(repo_root, file_path)
-
-    if not os.path.exists(full_path):
-        raise HTTPException(status_code=404, detail=f"File '{file_path}' not found")
+    if not full_path.is_file():
+        raise HTTPException(status_code=404, detail=f"File '{rel_posix}' not found")
 
     try:
-        chunks = chunk_file(file_path, open(full_path, "rb").read())
+        with open(full_path, "rb") as f:
+            chunks = chunk_file(rel_posix, f.read())
     except Exception:
-        raise HTTPException(status_code=400, detail=f"Could not chunk '{file_path}'")
+        raise HTTPException(status_code=400, detail=f"Could not chunk '{rel_posix}'")
 
     if not chunks:
-        raise HTTPException(status_code=400, detail=f"No chunks for '{file_path}'")
+        raise HTTPException(status_code=400, detail=f"No chunks for '{rel_posix}'")
 
     # Get graph for context
     graph_stored = get_special_chunk(repo_id, "dependency_graph")
@@ -605,7 +682,7 @@ def get_file_summary_endpoint(repo_id: str, file_path: str):
     else:
         graph = DependencyGraph(nodes=[], edges=[], adjacency={}, reverse={})
 
-    summary = summarize_file(file_path, chunks, graph)
+    summary = summarize_file(rel_posix, chunks, graph)
 
     response_data = {
         "file_path": summary.file_path,
@@ -617,14 +694,14 @@ def get_file_summary_endpoint(repo_id: str, file_path: str):
 
     # 3. Store in Qdrant for future
     try:
-        vector = embed_single(f"file summary {file_path}")
+        vector = embed_single(f"file summary {rel_posix}")
         store_special_chunk(
             collection_name=repo_id,
             element_type="file_summary",
             name=cache_name,
             data=json.dumps(response_data),
             vector=vector,
-            extra_payload={"file_path": file_path},
+            extra_payload={"file_path": rel_posix},
         )
     except Exception:
         pass

@@ -150,3 +150,34 @@ def get_special_chunk(
     if points:
         return points[0].payload
     return None
+
+
+def get_chunks_by_file(
+    collection_name: str,
+    file_path: str,
+    batch_size: int = 100,
+) -> list[dict]:
+    """Retrieve all chunks for a specific file_path via Qdrant scroll pagination."""
+    client = _get_client()
+    normalized = file_path.replace("\\", "/")
+    scroll_filter = Filter(
+        must=[FieldCondition(key="file_path", match=MatchValue(value=normalized))]
+    )
+
+    chunks: list[dict] = []
+    offset = None
+    while True:
+        points, offset = client.scroll(
+            collection_name=collection_name,
+            scroll_filter=scroll_filter,  # type: ignore[arg-type]
+            limit=batch_size,
+            offset=offset,
+        )
+        for point in points:
+            if point.payload:
+                chunks.append(point.payload)
+        if offset is None:
+            break
+
+    chunks.sort(key=lambda c: (c.get("start_line", 0), c.get("end_line", 0)))
+    return chunks

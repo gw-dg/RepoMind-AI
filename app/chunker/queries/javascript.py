@@ -150,8 +150,7 @@ JAVASCRIPT_QUERIES: dict[str, str] = {
     "import_default": """
     (import_statement
         (import_clause
-            (import_default_specifier
-                (identifier) @default_name))
+            (identifier) @default_name)
         source: (string) @source) @import_default
     """,
     "import_named": """
@@ -571,8 +570,7 @@ IMPORTS = """
 
 (import_statement
     (import_clause
-        (import_default_specifier
-            (identifier) @import.default))) @import.default
+        (identifier) @import.default)) @import.default
 
 (import_statement
     (import_clause

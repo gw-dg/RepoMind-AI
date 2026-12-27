@@ -10,65 +10,60 @@ Covers tables, views, procedures, functions, triggers, indexes, and other SQL-sp
 SQL_QUERIES: dict[str, str] = {
     # --- Basic DDL Statements ---
     "table": """
-    (create_table_statement
-        table_name: (identifier) @table_name) @table
+    (create_table
+        (object_reference
+            name: (identifier) @table_name)) @table
     """,
     "create_table": """
-    (create_table_statement
-        table_name: (identifier) @table_name
+    (create_table
+        (object_reference
+            name: (identifier) @table_name)
         (column_definitions
             (column_definition
-                column_name: (identifier) @column_name
-                data_type: (_) @column_type)*) @columns) @create_table
+                name: (identifier) @column_name)*) @columns) @create_table
     """,
     "view": """
-    (create_view_statement
-        view_name: (identifier) @view_name) @view
+    (create_view
+        (object_reference
+            name: (identifier) @view_name)) @view
     """,
     "create_view": """
-    (create_view_statement
-        view_name: (identifier) @view_name
-        (select_statement) @view_query) @create_view
+    (create_view
+        (object_reference
+            name: (identifier) @view_name)) @create_view
     """,
     "index": """
-    (create_index_statement
-        index_name: (identifier) @index_name
-        table_name: (identifier) @table_name) @index
+    (create_index
+        column: (identifier)? @index_name
+        (object_reference
+            name: (identifier) @table_name)) @index
     """,
     "create_index": """
-    (create_index_statement
-        index_name: (identifier) @index_name
-        table_name: (identifier) @table_name
-        (column_list
-            (identifier) @index_column)*) @create_index
+    (create_index
+        column: (identifier)? @index_name
+        (object_reference
+            name: (identifier) @table_name)) @create_index
     """,
     # --- Stored Procedures and Functions ---
     "procedure": """
-    (create_procedure_statement
-        procedure_name: (identifier) @procedure_name) @procedure
+    (create_function
+        (object_reference
+            name: (identifier) @procedure_name)) @procedure
     """,
     "create_procedure": """
-    (create_procedure_statement
-        procedure_name: (identifier) @procedure_name
-        (parameter_list
-            (parameter
-                parameter_name: (identifier) @param_name
-                data_type: (_) @param_type)*)?
-        (compound_statement) @procedure_body) @create_procedure
+    (create_function
+        (object_reference
+            name: (identifier) @procedure_name)) @create_procedure
     """,
     "function": """
-    (create_function_statement
-        function_name: (identifier) @function_name) @function
+    (create_function
+        (object_reference
+            name: (identifier) @function_name)) @function
     """,
     "create_function": """
-    (create_function_statement
-        function_name: (identifier) @function_name
-        (parameter_list
-            (parameter
-                parameter_name: (identifier) @param_name
-                data_type: (_) @param_type)*)?
-        return_type: (_) @return_type
-        (compound_statement) @function_body) @create_function
+    (create_function
+        (object_reference
+            name: (identifier) @function_name)) @create_function
     """,
     # --- Triggers ---
     "trigger": """

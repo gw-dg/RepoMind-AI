@@ -133,10 +133,9 @@ def think_node(state: AgentState) -> AgentState:
     _ensure_api_keys()
     settings = get_settings()
 
-    # On later iterations when we already have tool results,
-    # use tool_choice="none" to force a text answer (avoids Groq tool_use_failed)
+    # Force a text answer only on the final iteration when we already have tool results
     has_results = _has_tool_results(state)
-    tool_choice = "none" if (has_results and state["iteration"] >= 2) else "auto"
+    tool_choice = "none" if (has_results and state["iteration"] >= MAX_ITERATIONS - 1) else "auto"
 
     try:
         kwargs: dict = {
@@ -218,12 +217,15 @@ def act_node(state: AgentState) -> AgentState:
     if not pending:
         return state
 
+    callback = state.get("on_tool_call")
     for tool_call in pending:
         tool_name = tool_call["tool"]
         tool_args = tool_call["args"]
         tool_id = tool_call["id"]
 
         logger.info(f"Agent calling tool: {tool_name}({tool_args})")
+        if callback:
+            callback({"tool": tool_name, "args": tool_args})
 
         result = execute_tool(state["repo_id"], tool_name, tool_args)
 
@@ -292,6 +294,7 @@ def run_agent(
     repo_id: str,
     question: str,
     session_id: str | None = None,
+    on_tool_call=None,
 ) -> AgentResponse:
     """
     Run the agent to answer a question about a repo.
@@ -331,6 +334,7 @@ def run_agent(
         "tool_calls": [],
         "final_answer": "",
         "iteration": 0,
+        "on_tool_call": on_tool_call,
     }
 
     final_state = _compiled_graph.invoke(initial_state)

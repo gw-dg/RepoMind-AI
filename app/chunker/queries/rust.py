@@ -33,7 +33,7 @@ RUST_QUERIES: dict[str, str] = {
     """,
     "async_fn": """
     (function_item
-      (modifiers) @mod
+      (function_modifiers) @mod
       (#match? @mod "async")) @async_fn
     """,
     # --- Fields and Variants ---

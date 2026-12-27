@@ -70,13 +70,11 @@ def process_repo(github_url: str) -> PipelineResult:
         try:
             source_bytes = file_data.content.encode("utf-8")
 
-            # Use relative path from repo root for cleaner chunk metadata
+            # Use POSIX relative path from repo root for consistent cross-OS chunk metadata
             try:
-                relative_path = str(
-                    Path(file_path).relative_to(repo.path)
-                )
+                relative_path = Path(file_path).relative_to(repo.path).as_posix()
             except ValueError:
-                relative_path = file_path
+                relative_path = file_path.replace("\\", "/")
 
             chunks = chunk_file(relative_path, source_bytes)
 

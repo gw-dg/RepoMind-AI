@@ -66,6 +66,14 @@ QUERY_MAP: dict[str, list[tuple[str, str]]] = {
         ("exports", "export"),
         ("variables", "variable"),
     ],
+    "tsx": [
+        ("classes", "class"),
+        ("interfaces", "interface"),
+        ("functions", "function"),
+        ("imports", "import"),
+        ("exports", "export"),
+        ("variables", "variable"),
+    ],
     "java": [
         ("classes", "class"),
         ("methods", "function"),
@@ -403,6 +411,7 @@ def chunk_file(file_path: str, source_bytes: bytes | None = None) -> list[Chunk]
     Returns:
         List of Chunk objects ready for embedding.
     """
+    file_path = file_path.replace("\\", "/")
     language = LanguageLoader.detect_language(file_path)
     if language is None:
         return []
@@ -414,6 +423,9 @@ def chunk_file(file_path: str, source_bytes: bytes | None = None) -> list[Chunk]
                 source_bytes = f.read()
         except (OSError, IOError):
             return []
+
+    if not source_bytes or not source_bytes.strip():
+        return []
 
     # Parse → AST
     loader = get_loader()

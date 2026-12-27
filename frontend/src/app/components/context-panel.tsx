@@ -36,9 +36,10 @@ interface ContextPanelProps {
   repoId: string;
   selectedFile?: string;
   onFileClick?: (path: string) => void;
+  knownFiles?: Set<string>;
 }
 
-export function ContextPanel({ repoId, selectedFile, onFileClick }: ContextPanelProps) {
+export function ContextPanel({ repoId, selectedFile, onFileClick, knownFiles }: ContextPanelProps) {
   const { data: fileData, isLoading } = useQuery({
     queryKey: ["file", repoId, selectedFile],
     queryFn: () => fetchFile(repoId, selectedFile!),
@@ -56,7 +57,13 @@ export function ContextPanel({ repoId, selectedFile, onFileClick }: ContextPanel
   const monacoLang = fileData ? (LANG_MAP[fileData.language] || "plaintext") : "plaintext";
 
   const FILE_PATH_RE = /^[\w\-./]+\.\w{1,10}$/;
-  const isFilePath = (text: string) => FILE_PATH_RE.test(text.trim()) && (text.includes("/") || text.includes("."));
+  const isFilePath = (text: string) => {
+    const trimmed = text.trim().replace(/\\/g, "/");
+    if (knownFiles && knownFiles.size > 0) {
+      return knownFiles.has(trimmed);
+    }
+    return FILE_PATH_RE.test(trimmed) && trimmed.includes("/");
+  };
 
   const markdownComponents = {
     code({ className, children, ...props }: any) {

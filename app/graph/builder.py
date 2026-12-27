@@ -5,7 +5,9 @@ Graph Builder — parses imports from AST to build a file dependency graph.
 from __future__ import annotations
 
 import os
-from pathlib import Path
+import posixpath
+import re
+from pathlib import Path, PurePosixPath
 
 from ..chunker.language_loader import LanguageLoader, get_loader
 from ..chunker.query_loader import get_query_loader
@@ -17,6 +19,7 @@ _IMPORT_QUERIES: dict[str, list[str]] = {
     "python": ["imports"],
     "javascript": ["imports"],
     "typescript": ["imports"],
+    "tsx": ["imports"],
     "java": ["import"],
     "go": ["import"],
     "rust": ["mod"],
@@ -33,6 +36,8 @@ _IMPORT_QUERIES: dict[str, list[str]] = {
     "sql": [],
 }
 
+_JS_FROM_RE = re.compile(r"""(?:from\s+|import\s+|require\s*\(\s*)['"]([^'"]+)['"]""")
+
 
 def _parse_module_name(import_text: str) -> str:
     """
@@ -41,10 +46,20 @@ def _parse_module_name(import_text: str) -> str:
     "from .repo_cloner import clone_repo" → ".repo_cloner"
     "from ..config import X"              → "..config"
     "import os"                           → "os"
-    "from pathlib import Path"            → "pathlib"
-    "clone_repo"                          → "" (just a name, skip)
+    "import { foo } from './bar'"         → "./bar"
+    "import './setup'"                    → "./setup"
     """
     text = import_text.strip()
+
+    # JS/TS ES module imports and require("...")
+    js_match = _JS_FROM_RE.search(text)
+    if js_match and (
+        text.startswith("import ")
+        or text.startswith("import'")
+        or text.startswith('import"')
+        or "require(" in text
+    ):
+        return js_match.group(1)
 
     if text.startswith("from "):
         # "from .repo_cloner import X" → ".repo_cloner"
@@ -75,12 +90,37 @@ def _resolve_import(
     repo_files: set[str],
 ) -> str | None:
     """
-    Try to resolve a module name to an actual file in the repo.
+    Try to resolve a module name to a POSIX repo-relative file path.
     """
     if not module_name:
         return None
 
-    source_dir = str(Path(source_file).parent)
+    source_dir = PurePosixPath(source_file).parent.as_posix()
+    if source_dir == ".":
+        source_dir = ""
+
+    # JS/TS relative path imports (e.g. "./foo", "../bar/baz")
+    if module_name.startswith("./") or module_name.startswith("../"):
+        joined = posixpath.join(source_dir, module_name) if source_dir else module_name
+        base = posixpath.normpath(joined)
+        candidates = [
+            base,
+            f"{base}.ts",
+            f"{base}.tsx",
+            f"{base}.js",
+            f"{base}.jsx",
+            f"{base}.mjs",
+            f"{base}.cjs",
+            posixpath.join(base, "index.ts"),
+            posixpath.join(base, "index.tsx"),
+            posixpath.join(base, "index.js"),
+            posixpath.join(base, "index.jsx"),
+        ]
+        for candidate in candidates:
+            normalized = posixpath.normpath(candidate)
+            if normalized in repo_files:
+                return normalized
+        return None
 
     # Relative imports (Python style: starts with dots)
     if module_name.startswith("."):
@@ -91,24 +131,28 @@ def _resolve_import(
             else:
                 break
 
-        module_part = module_name[dots:].split(".")[0] if module_name[dots:] else ""
+        module_part = module_name[dots:].replace(".", "/") if module_name[dots:] else ""
         if not module_part:
             return None
 
         resolved_dir = source_dir
         for _ in range(dots - 1):
-            resolved_dir = str(Path(resolved_dir).parent)
+            resolved_dir = PurePosixPath(resolved_dir).parent.as_posix()
+            if resolved_dir == ".":
+                resolved_dir = ""
 
+        base = posixpath.join(resolved_dir, module_part) if resolved_dir else module_part
         candidates = [
-            os.path.join(resolved_dir, f"{module_part}.py"),
-            os.path.join(resolved_dir, module_part, "__init__.py"),
-            os.path.join(resolved_dir, f"{module_part}.js"),
-            os.path.join(resolved_dir, f"{module_part}.ts"),
-            os.path.join(resolved_dir, f"{module_part}.go"),
+            f"{base}.py",
+            posixpath.join(base, "__init__.py"),
+            f"{base}.js",
+            f"{base}.ts",
+            f"{base}.tsx",
+            f"{base}.go",
         ]
 
         for candidate in candidates:
-            normalized = os.path.normpath(candidate)
+            normalized = posixpath.normpath(candidate)
             if normalized in repo_files:
                 return normalized
         return None
@@ -116,15 +160,16 @@ def _resolve_import(
     # Absolute imports: try to map to repo files
     parts = module_name.split(".")
     for i in range(len(parts), 0, -1):
-        module_path = os.path.join(*parts[:i])
+        module_path = posixpath.join(*parts[:i])
         candidates = [
             f"{module_path}.py",
-            os.path.join(module_path, "__init__.py"),
+            posixpath.join(module_path, "__init__.py"),
             f"{module_path}.js",
             f"{module_path}.ts",
+            f"{module_path}.tsx",
         ]
         for candidate in candidates:
-            normalized = os.path.normpath(candidate)
+            normalized = posixpath.normpath(candidate)
             if normalized in repo_files:
                 return normalized
 
@@ -189,14 +234,17 @@ def build_graph(
     """
     loader = get_loader()
 
-    # Normalize all paths relative to repo_root
+    # Normalize all paths relative to repo_root using POSIX forward slashes
     rel_paths: list[str] = []
     for fp in file_paths:
         try:
-            rel = os.path.relpath(fp, repo_root)
+            rel = Path(fp).relative_to(Path(repo_root)).as_posix()
         except ValueError:
-            rel = fp
-        rel_paths.append(os.path.normpath(rel))
+            try:
+                rel = Path(os.path.relpath(fp, repo_root)).as_posix()
+            except ValueError:
+                rel = fp.replace("\\", "/")
+        rel_paths.append(rel)
 
     repo_files = set(rel_paths)
     edges: list[Edge] = []

@@ -58,6 +58,8 @@ class QueryLoader:
             return {}
 
         language = language.strip().lower()
+        if language == "tsx":
+            language = "typescript"
 
         if language in self._failed_languages:
             return {}

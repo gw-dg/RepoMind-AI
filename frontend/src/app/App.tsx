@@ -1,4 +1,4 @@
-import { useState, useEffect } from "react";
+import { useState, useEffect, useMemo } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useParams, useNavigate } from "react-router";
 import { Plus, X } from "lucide-react";
@@ -14,7 +14,21 @@ import { Button } from "./components/ui/button";
 import { Skeleton } from "./components/ui/skeleton";
 import { CommandPalette, SearchTrigger } from "./components/command-palette";
 import { toast } from "sonner";
-import { fetchRepos, ingestRepo, fetchStatus, cancelRepo } from "./lib/api";
+import { fetchRepos, fetchTreeList, ingestRepo, fetchStatus, cancelRepo, type TreeNode } from "./lib/api";
+
+function collectFilePaths(nodes: TreeNode[]): Set<string> {
+  const paths = new Set<string>();
+  for (const node of nodes) {
+    if (node.type === "file") {
+      paths.add(node.path);
+    } else if (node.children) {
+      for (const childPath of collectFilePaths(node.children)) {
+        paths.add(childPath);
+      }
+    }
+  }
+  return paths;
+}
 
 export default function App() {
   const { repoId: urlRepoId, sessionId: urlSessionId } = useParams();
@@ -22,7 +36,7 @@ export default function App() {
 
   const [selectedFile, setSelectedFile] = useState<string>();
   const [isDialogOpen, setIsDialogOpen] = useState(false);
-  const [isLoading, setIsLoading] = useState(false);
+  const [isAddingRepo, setIsAddingRepo] = useState(false);
   const [loadingProgress, setLoadingProgress] = useState(0);
   const [loadingMessage, setLoadingMessage] = useState("");
   const [loadingEta, setLoadingEta] = useState(0);
@@ -54,6 +68,19 @@ export default function App() {
   const repoId = urlRepoId || "";
   const sessionId = urlSessionId || null;
 
+  const { data: treeData } = useQuery({
+    queryKey: ["treelist", repoId],
+    queryFn: () => fetchTreeList(repoId),
+    enabled: !!repoId,
+  });
+
+  const knownFiles = useMemo(
+    () => (treeData?.tree ? collectFilePaths(treeData.tree) : new Set<string>()),
+    [treeData]
+  );
+
+  const showWorkspaceSkeleton = isAddingRepo && !repoId;
+
   // Auto-redirect to first repo if at root
   useEffect(() => {
     if (!urlRepoId && repos.length > 0) {
@@ -61,19 +88,22 @@ export default function App() {
     }
   }, [urlRepoId, repos, navigate]);
 
-  // Poll status while loading
+  // Poll status while adding a repo
   useEffect(() => {
-    if (!isLoading || !pendingRepoName) return;
+    if (!isAddingRepo || !pendingRepoName) return;
 
-    const interval = setInterval(async () => {
+    let cancelled = false;
+    const poll = async () => {
+      if (cancelled) return;
       try {
         const status = await fetchStatus(pendingRepoName);
+        if (cancelled) return;
         setLoadingProgress(status.progress);
         setLoadingMessage(status.message);
         setLoadingEta(status.eta_seconds || 0);
 
         if (status.status === "done") {
-          setIsLoading(false);
+          setIsAddingRepo(false);
           setLoadingProgress(100);
           setPendingRepoName("");
           setSelectedFile(undefined);
@@ -86,33 +116,46 @@ export default function App() {
             setLoadingMessage("");
             setLoadingEta(0);
           }, 500);
-        } else if (status.status === "failed") {
-          setIsLoading(false);
-          toast.error(`Indexing failed: ${status.message}`);
+        } else if (status.status === "failed" || status.status === "cancelled") {
+          setIsAddingRepo(false);
+          setPendingRepoName("");
+          if (status.status === "failed") {
+            toast.error(`Indexing failed: ${status.message}`);
+          } else {
+            toast.info("Indexing cancelled");
+          }
           setTimeout(() => {
             setLoadingProgress(0);
             setLoadingMessage("");
+            setLoadingEta(0);
           }, 3000);
         }
       } catch {
-        // ignore
+        // ignore transient poll errors
       }
-    }, 30000);
+    };
 
-    return () => clearInterval(interval);
-  }, [isLoading, pendingRepoName, queryClient, navigate]);
+    poll();
+    const interval = setInterval(poll, 1500);
+
+    return () => {
+      cancelled = true;
+      clearInterval(interval);
+    };
+  }, [isAddingRepo, pendingRepoName, queryClient, navigate]);
 
   const handleAddRepo = async (repoUrl: string) => {
-    const name = repoUrl.replace(/\/$/, "").split("/").pop() || "";
+    const name = repoUrl.trim().replace(/\/$/, "").split("/").pop()?.replace(/\.git$/, "") || "";
     setPendingRepoName(name);
-    setIsLoading(true);
+    setIsAddingRepo(true);
     setLoadingProgress(0);
     setLoadingMessage("Starting pipeline...");
 
     try {
       await ingestRepo(repoUrl);
     } catch (err) {
-      setIsLoading(false);
+      setIsAddingRepo(false);
+      setPendingRepoName("");
       const msg = err instanceof Error ? err.message : "Unknown error";
       toast.error(`Failed to start indexing: ${msg}`);
       setTimeout(() => {
@@ -130,9 +173,10 @@ export default function App() {
         // ignore
       }
     }
-    setIsLoading(false);
+    setIsAddingRepo(false);
     setLoadingProgress(0);
     setLoadingMessage("");
+    setLoadingEta(0);
     setPendingRepoName("");
   };
 
@@ -154,8 +198,16 @@ export default function App() {
 
   const handleNewChat = (forRepoId?: string) => {
     const targetRepo = forRepoId || repoId;
-    setSelectedFile(undefined);
+    if (targetRepo !== repoId) {
+      setSelectedFile(undefined);
+    }
     navigate(`/${targetRepo}`);
+  };
+
+  const handleSessionDeleted = (deletedRepoId: string, deletedSessionId: string) => {
+    if (deletedRepoId === repoId && deletedSessionId === sessionId) {
+      navigate(`/${repoId}`, { replace: true });
+    }
   };
 
   const handleSessionCreated = (newSessionId: string) => {
@@ -176,7 +228,7 @@ export default function App() {
             <SearchTrigger onClick={() => setCommandOpen(true)} />
           </div>
           <div className="flex items-center gap-2">
-            {!isLoading ? (
+            {!isAddingRepo ? (
               <>
                 <select
                   value={repoId}
@@ -212,7 +264,7 @@ export default function App() {
             )}
           </div>
         </div>
-        {isLoading && (
+        {isAddingRepo && (
           <div className="px-4 pb-2 space-y-1">
             <Progress value={Math.max(loadingProgress, 5)} className="h-1" />
             <div className="flex items-center justify-between">
@@ -229,7 +281,7 @@ export default function App() {
         )}
       </header>
 
-      <div className={isLoading ? "h-[calc(100vh-4rem)]" : "h-[calc(100vh-3rem)]"}>
+      <div className={isAddingRepo ? "h-[calc(100vh-4rem)]" : "h-[calc(100vh-3rem)]"}>
         <ResizablePanelGroup direction="horizontal">
           {/* Sessions sidebar */}
           <ResizablePanel
@@ -237,7 +289,7 @@ export default function App() {
             minSize={isSidebarCollapsed ? 4 : 10}
             maxSize={isSidebarCollapsed ? 4 : 20}
           >
-            {isLoading ? (
+            {showWorkspaceSkeleton ? (
               <div className="h-full flex flex-col bg-white dark:bg-zinc-950 border-r border-zinc-200 dark:border-zinc-800">
                 <div className="px-3 py-3 border-b border-zinc-200 dark:border-zinc-800">
                   <Skeleton className="h-4 w-16" />
@@ -253,6 +305,7 @@ export default function App() {
                 currentRepoId={repoId}
                 onChatSelect={handleChatSelect}
                 onNewChat={handleNewChat}
+                onSessionDeleted={handleSessionDeleted}
                 selectedSessionId={sessionId}
                 isCollapsed={isSidebarCollapsed}
                 onToggleCollapse={() => setIsSidebarCollapsed(!isSidebarCollapsed)}
@@ -264,7 +317,7 @@ export default function App() {
 
           {/* File explorer */}
           <ResizablePanel defaultSize={17} minSize={12} maxSize={25}>
-            {isLoading ? (
+            {showWorkspaceSkeleton ? (
               <FileExplorerSkeleton />
             ) : (
               <FileExplorer
@@ -279,7 +332,7 @@ export default function App() {
 
           {/* Chat */}
           <ResizablePanel defaultSize={42} minSize={30}>
-            {isLoading ? (
+            {showWorkspaceSkeleton ? (
               <ChatPanelSkeleton />
             ) : (
               <ChatPanel
@@ -287,6 +340,7 @@ export default function App() {
                 sessionId={sessionId}
                 onSessionCreated={handleSessionCreated}
                 onFileClick={setSelectedFile}
+                knownFiles={knownFiles}
               />
             )}
           </ResizablePanel>
@@ -295,10 +349,15 @@ export default function App() {
 
           {/* Context */}
           <ResizablePanel defaultSize={25} minSize={18} maxSize={35}>
-            {isLoading ? (
+            {showWorkspaceSkeleton ? (
               <ContextPanelSkeleton />
             ) : (
-              <ContextPanel repoId={repoId} selectedFile={selectedFile} onFileClick={setSelectedFile} />
+              <ContextPanel
+                repoId={repoId}
+                selectedFile={selectedFile}
+                onFileClick={setSelectedFile}
+                knownFiles={knownFiles}
+              />
             )}
           </ResizablePanel>
         </ResizablePanelGroup>

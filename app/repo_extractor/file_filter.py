@@ -1,10 +1,14 @@
 import os
-from .config import IGNORED_DIRS, ALLOWED_EXTENSIONS, DENIED_EXTENSIONS, DENIED_FILENAMES, MAX_FILE_SIZE
+from pathlib import Path
+
+from .config import ALLOWED_EXTENSIONS, DENIED_EXTENSIONS, DENIED_FILENAMES, IGNORED_DIRS, MAX_FILE_SIZE
+
 
 def filter_files(file_paths):
     filtered = []
     for file in file_paths:
-        if any(ignored in file for ignored in IGNORED_DIRS):
+        parts = Path(file).parts
+        if any(part in IGNORED_DIRS for part in parts):
             continue
 
         basename = os.path.basename(file).lower()
