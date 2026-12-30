@@ -81,11 +81,17 @@ class LanguageLoader:
         ".swift": "swift",
         ".sh": "bash", ".bash": "bash", ".zsh": "bash",
         ".yaml": "yaml", ".yml": "yaml",
+        ".toml": "toml",
     }
 
     @classmethod
     def detect_language(cls, file_path: str) -> str | None:
-        """Detect language from file extension."""
+        """Detect language from filename or file extension."""
+        name = Path(file_path).name.lower()
+        if name == "dockerfile":
+            return "dockerfile"
+        if name == "makefile":
+            return "makefile"
         ext = Path(file_path).suffix.lower()
         return cls.EXTENSION_TO_LANGUAGE.get(ext)
 

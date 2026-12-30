@@ -5,12 +5,16 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from .api.routes_v1 import router as v1_router
 from .db.engine import create_tables
+from .indexer.store import close_qdrant_client
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     create_tables()
-    yield
+    try:
+        yield
+    finally:
+        close_qdrant_client()
 
 
 app = FastAPI(

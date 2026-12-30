@@ -1,5 +1,7 @@
 # Secrets
 .env
+.env.*
+!.env.example
 
 # Python-generated files
 __pycache__/
@@ -9,9 +11,18 @@ dist/
 wheels/
 *.egg-info
 data/
+.pytest_cache/
+*.log
+
 # Virtual environments
 .venv
 
+# Local audit / evaluation outputs (keep code, exclude run artifacts & prompt)
+MASTER-PROMPT.md
+evals/results/
+reports/
+
+# Frontend / editor / other
 node_modules/
 guidelines/
 .claude

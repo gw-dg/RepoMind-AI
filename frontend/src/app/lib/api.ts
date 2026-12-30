@@ -137,8 +137,12 @@ export function fetchSessions(repoId: string): Promise<{ sessions: SessionItem[]
   return fetchJson(`/sessions/${encodeURIComponent(repoId)}`);
 }
 
-export function fetchSessionMessages(repoId: string, sessionId: string): Promise<{ session: SessionItem; messages: MessageItem[] }> {
-  return fetchJson(`/sessions/${encodeURIComponent(repoId)}/${encodeURIComponent(sessionId)}`);
+export function fetchSessionMessages(
+  repoId: string,
+  sessionId: string,
+  signal?: AbortSignal,
+): Promise<{ session: SessionItem; messages: MessageItem[] }> {
+  return fetchJson(`/sessions/${encodeURIComponent(repoId)}/${encodeURIComponent(sessionId)}`, { signal });
 }
 
 export function deleteSession(repoId: string, sessionId: string): Promise<{ status: string }> {

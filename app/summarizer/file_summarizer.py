@@ -10,6 +10,7 @@ import os
 import litellm
 
 from ..chunker.chunk_builder import Chunk
+from ..config.llm import rate_limited_completion
 from ..config.settings import get_settings
 from ..graph.models import DependencyGraph
 from ..graph.traversal import get_dependencies, get_dependents
@@ -82,11 +83,11 @@ def summarize_file(
     context = _build_file_context(file_path, chunks, graph)
     language = chunks[0].language if chunks else "unknown"
 
-    response = litellm.completion(
+    response = rate_limited_completion(
         model=settings.llm_model,
         messages=[
             {"role": "system", "content": _FILE_SUMMARY_PROMPT},
-            {"role": "user", "content": f"File: {file_path}\n\n{context}"},
+            {"role": "user", "content": f"File: {file_path}\n\n{context[:settings.llm_max_context_chars]}"},
         ],
     )
 

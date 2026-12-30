@@ -10,6 +10,7 @@ import os
 import litellm
 
 from ..chunker.chunk_builder import Chunk
+from ..config.llm import rate_limited_completion
 from ..config.settings import get_settings
 from ..graph.models import DependencyGraph
 from ..graph.traversal import get_dependencies, get_dependents
@@ -229,10 +230,12 @@ def summarize_repo(
             chunks_by_file[chunk.file_path] = []
         chunks_by_file[chunk.file_path].append(chunk)
 
-    # Build context and call LLM once
+    # Build context (capped to comply with free-tier TPM limits) and call LLM once
     context = _build_single_call_context(chunks_by_file, graph)
+    if len(context) > settings.llm_max_context_chars:
+        context = context[:settings.llm_max_context_chars] + "\n... [truncated for TPM budget]"
 
-    response = litellm.completion(
+    response = rate_limited_completion(
         model=settings.llm_model,
         messages=[
             {"role": "system", "content": _SINGLE_CALL_PROMPT},

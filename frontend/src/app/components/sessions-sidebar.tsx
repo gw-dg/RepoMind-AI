@@ -21,9 +21,10 @@ interface RepoGroupProps {
 function RepoGroup({ repo, isExpanded, onToggle, onChatSelect, onNewChat, onSessionDeleted, selectedSessionId }: RepoGroupProps) {
   const queryClient = useQueryClient();
 
-  const { data: sessionsData } = useQuery({
+  const { data: sessionsData, isLoading: isLoadingSessions } = useQuery({
     queryKey: ["sessions", repo.repo_id],
     queryFn: () => fetchSessions(repo.repo_id),
+    enabled: isExpanded,
   });
 
   const sessions = sessionsData?.sessions || [];
@@ -71,7 +72,10 @@ function RepoGroup({ repo, isExpanded, onToggle, onChatSelect, onNewChat, onSess
 
       {isExpanded && (
         <div className="ml-4 space-y-0.5">
-          {sessions.length === 0 && (
+          {isLoadingSessions && (
+            <div className="px-3 py-2 text-xs text-zinc-400">Loading chats...</div>
+          )}
+          {!isLoadingSessions && sessions.length === 0 && (
             <div className="px-3 py-2 text-xs text-zinc-400">No chats yet</div>
           )}
           {sessions.map((session) => (
@@ -115,16 +119,19 @@ function RepoGroup({ repo, isExpanded, onToggle, onChatSelect, onNewChat, onSess
 
 function CollapsedRepoGroup({
   repo,
+  isActive,
   onChatSelect,
   selectedSessionId,
 }: {
   repo: Repo;
+  isActive: boolean;
   onChatSelect: (repoId: string, sessionId: string) => void;
   selectedSessionId?: string | null;
 }) {
   const { data: sessionsData } = useQuery({
     queryKey: ["sessions", repo.repo_id],
     queryFn: () => fetchSessions(repo.repo_id),
+    enabled: isActive,
   });
 
   const sessions = sessionsData?.sessions || [];
@@ -220,6 +227,7 @@ export function SessionsSidebar({
               <CollapsedRepoGroup
                 key={repo.repo_id}
                 repo={repo}
+                isActive={repo.repo_id === currentRepoId || expandedRepos.has(repo.repo_id)}
                 onChatSelect={onChatSelect}
                 selectedSessionId={selectedSessionId}
               />

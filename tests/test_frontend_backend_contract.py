@@ -81,7 +81,7 @@ class TestFrontendBackendContract(unittest.TestCase):
             orig_cwd = os.getcwd()
             try:
                 os.chdir(tmpdir)
-                with patch("qdrant_client.QdrantClient", return_value=mock_qdrant), \
+                with patch("app.api.routes_v1.get_qdrant_client", return_value=mock_qdrant), \
                      patch("app.api.routes_v1.get_special_chunk", side_effect=fake_get_special_chunk), \
                      patch("app.api.routes_v1.collection_exists", return_value=True), \
                      patch("app.api.routes_v1.get_db", side_effect=lambda: iter([MagicMock()])), \

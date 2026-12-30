@@ -85,10 +85,20 @@ def get_file_summary(repo_id: str, file_path: str) -> str:
     return f"No summary found for {file_path}."
 
 
-def get_file_chunks(repo_id: str, file_path: str) -> str:
-    """Get ALL chunks for a specific file — shows complete file structure."""
+def get_file_chunks(
+    repo_id: str,
+    file_path: str,
+    start_line: int | None = None,
+    end_line: int | None = None,
+) -> str:
+    """Get chunks for a specific file (optionally filtered to a line range)."""
     file_path = file_path.replace("\\", "/")
-    file_results = get_chunks_by_file(repo_id, file_path)
+    file_results = get_chunks_by_file(
+        repo_id,
+        file_path,
+        start_line=start_line,
+        end_line=end_line,
+    )
 
     if not file_results:
         return f"No chunks found for {file_path}."
@@ -215,11 +225,13 @@ TOOL_DEFINITIONS = [
         "type": "function",
         "function": {
             "name": "get_file_chunks",
-            "description": "Get ALL code chunks for a specific file — shows the complete file structure including all functions, classes, imports.",
+            "description": "Get code chunks for a specific file — shows file structure and code, optionally sliced to a line range.",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "file_path": {"type": "string", "description": "Relative path to the file (e.g., 'app/main.py')"}
+                    "file_path": {"type": "string", "description": "Relative path to the file (e.g., 'app/main.py')"},
+                    "start_line": {"type": "integer", "description": "Optional inclusive 1-based start line filter"},
+                    "end_line": {"type": "integer", "description": "Optional inclusive 1-based end line filter"},
                 },
                 "required": ["file_path"],
             },

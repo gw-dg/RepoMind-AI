@@ -65,7 +65,7 @@ class TestChatStreamingEdgeCases(unittest.TestCase):
         """tool_call SSE events must be emitted via on_tool_call before run_agent returns."""
         from app.agent.models import AgentResponse, ToolCall
 
-        def fake_run_agent(repo_id, question, session_id=None, on_tool_call=None):
+        def fake_run_agent(repo_id, question, session_id=None, on_tool_call=None, chat_history=None):
             if on_tool_call:
                 on_tool_call({"tool": "search_code", "args": {"query": "auth"}})
             return AgentResponse(
@@ -78,7 +78,7 @@ class TestChatStreamingEdgeCases(unittest.TestCase):
 
         fake_session = SimpleNamespace(id="11111111-1111-1111-1111-111111111111", name="hi")
         with patch("app.api.routes_v1.collection_exists", return_value=True), \
-             patch("app.api.routes_v1.get_db", return_value=iter([MagicMock()])), \
+             patch("app.api.routes_v1.get_db", side_effect=lambda: iter([MagicMock()])), \
              patch("app.api.routes_v1.create_session", return_value=fake_session), \
              patch("app.api.routes_v1.add_message"), \
              patch("app.api.routes_v1.run_agent", side_effect=fake_run_agent):

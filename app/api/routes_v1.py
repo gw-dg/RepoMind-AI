@@ -3,6 +3,7 @@ API v1 routes — all endpoints for the frontend.
 """
 
 import json
+import logging
 import os
 import queue
 import shutil
@@ -12,8 +13,9 @@ from pathlib import Path
 
 from fastapi import APIRouter, HTTPException
 from fastapi.sse import EventSourceResponse, ServerSentEvent
+from sqlalchemy.exc import SQLAlchemyError
 
-from ..agent.agent import run_agent
+from ..agent.agent import format_history_messages, run_agent
 from ..chunker.chunk_builder import chunk_file
 from ..chunker.language_loader import LanguageLoader
 from ..config.settings import get_settings
@@ -34,11 +36,21 @@ from ..indexer.progress import progress_store
 from ..indexer.store import (
     collection_exists,
     delete_collection,
+    get_qdrant_client,
     get_special_chunk,
     store_special_chunk,
 )
 from ..pipeline import process_repo
+from ..repo_extractor.config import IGNORED_DIRS
+from ..repo_extractor.file_filter import (
+    get_eligible_repo_files,
+    is_path_eligible,
+    is_sensitive_filename,
+)
+from ..repo_extractor.repo_cloner import canonical_repo_id
 from ..summarizer.repo_summarizer import summarize_repo
+
+logger = logging.getLogger(__name__)
 from .schemas import (
     CancelResponse,
     ChatRequest,
@@ -80,15 +92,17 @@ def _resolve_repo_file(repo_id: str, file_path: str) -> tuple[Path, str]:
         raise HTTPException(status_code=400, detail="Invalid file path")
 
     rel_posix = candidate.relative_to(repo_root).as_posix()
+    if is_sensitive_filename(rel_posix):
+        raise HTTPException(status_code=403, detail="Access to sensitive files is restricted")
     return candidate, rel_posix
 
 
 def _parse_repo_id(github_url: str) -> str:
-    """Extract and normalize repo_id from a Git URL (stripping .git suffix)."""
-    name = github_url.strip().rstrip("/").split("/")[-1].removesuffix(".git")
-    if not name or name in {".", ".."}:
-        raise HTTPException(status_code=400, detail="Invalid GitHub repository URL")
-    return name
+    """Extract a deterministic, collision-resistant repo_id from a validated Git URL."""
+    try:
+        return canonical_repo_id(github_url)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
 
 
 def _parse_uuid(value: str, field_name: str = "session_id") -> uuid.UUID:
@@ -136,21 +150,24 @@ def _run_pipeline_background(repo_id: str, github_url: str, job_id: float) -> No
             )
             return
 
-        # Step 3: Build + store dependency graph
+        # Step 3: Build + store dependency graph using the same canonical file manifest
         progress_store.update(repo_id, job_id, status="storing", message="Building dependency graph...")
+        stage_warnings: list[str] = []
+        settings = get_settings()
+        file_paths = get_eligible_repo_files(
+            pipeline_result.repo_path,
+            include_tests=not settings.exclude_tests_from_index,
+            extra_ignored_dirs=set(settings.extra_ignored_dirs or []),
+        )
+        graph = DependencyGraph(nodes=[], edges=[], adjacency={}, reverse={})
         try:
-            file_paths = []
-            for root, dirs, files in os.walk(pipeline_result.repo_path):
-                dirs[:] = [d for d in dirs if d not in {"__pycache__", ".git", "node_modules", "venv", ".venv"}]
-                for f in files:
-                    file_paths.append(os.path.join(root, f))
-
             graph = build_graph(file_paths, pipeline_result.repo_path)
             graph_data = json.dumps(graph.model_dump())
             graph_vector = embed_single("dependency graph file imports architecture")
             store_special_chunk(repo_id, "dependency_graph", "dependency_graph", graph_data, graph_vector)
-        except Exception:
-            pass  # Graph failure shouldn't block
+        except Exception as exc:
+            logger.exception("Dependency graph build failed for repo '%s'", repo_id)
+            stage_warnings.append(f"graph: {type(exc).__name__}")
 
         if progress_store.is_cancelled(repo_id, job_id):
             _cleanup_repo(repo_id, pipeline_result.repo_path, job_id)
@@ -166,14 +183,20 @@ def _run_pipeline_background(repo_id: str, github_url: str, job_id: float) -> No
             summary_result = summarize_repo(repo_id, pipeline_result.chunks, graph, languages)
             summary_vector = embed_single("repository architecture overview summary")
             store_special_chunk(repo_id, "repo_summary", "repo_summary", json.dumps(summary_result.model_dump()), summary_vector)
-        except Exception:
-            pass  # Summary failure shouldn't block
+        except Exception as exc:
+            logger.exception("Repository summary generation failed for repo '%s'", repo_id)
+            stage_warnings.append(f"summary: {type(exc).__name__}")
 
+        done_msg = (
+            f"Indexing complete (partial warnings: {', '.join(stage_warnings)})"
+            if stage_warnings
+            else "Indexing complete"
+        )
         progress_store.update(
             repo_id, job_id,
             status="done",
             indexed_chunks=index_result.indexed_chunks,
-            message="Indexing complete",
+            message=done_msg,
         )
 
     except InterruptedError:
@@ -206,7 +229,7 @@ def ingest_repo(request: RepoRequest):
 
     # Check if already processing
     existing = progress_store.get(repo_id)
-    if existing and existing.status in ("cloning", "embedding", "storing"):
+    if existing and existing.status in ("pending", "cloning", "embedding", "storing"):
         return RepoResponse(
             repo_id=repo_id,
             status="already_processing",
@@ -309,7 +332,7 @@ def cancel_repo(repo_id: str):
 @router.post("/chat", response_class=EventSourceResponse)
 def chat_stream(chat_input: ChatRequest):
     """Chat with the agent. Returns SSE stream with tool calls and final answer.
-    Creates a session on first message if session_id is None."""
+    Validates session existence & repo ownership before starting SSE."""
     if not collection_exists(chat_input.repo_id):
         raise HTTPException(status_code=404, detail=f"Repo '{chat_input.repo_id}' not found")
 
@@ -319,29 +342,53 @@ def chat_stream(chat_input: ChatRequest):
         else None
     )
 
+    # Validate session / create new session + persist user message BEFORE starting SSE
+    prior_history: list[dict] = []
+    created_session_info: dict | None = None
+    session_id = parsed_session_id
+
+    db_pre = next(get_db())
+    try:
+        if session_id is not None:
+            existing_session = get_session(db_pre, session_id)
+            if not existing_session:
+                raise HTTPException(status_code=404, detail="Session not found")
+            if existing_session.repo_id != chat_input.repo_id:
+                raise HTTPException(status_code=403, detail="Session does not belong to this repository")
+            prior_messages = get_messages(db_pre, session_id)
+            prior_history = format_history_messages(prior_messages)
+        else:
+            session = create_session(db_pre, chat_input.repo_id, chat_input.question)
+            session_id = session.id
+            created_session_info = {
+                "type": "session_created",
+                "session_id": str(session_id),
+                "name": session.name,
+            }
+
+        add_message(db_pre, session_id, "user", chat_input.question)
+    except HTTPException:
+        raise
+    except SQLAlchemyError:
+        db_pre.rollback()
+        if created_session_info is not None and session_id is not None:
+            try:
+                delete_session(db_pre, session_id)
+            except SQLAlchemyError:
+                db_pre.rollback()
+        raise HTTPException(status_code=503, detail="Database error while preparing chat session")
+    finally:
+        db_pre.close()
+
     def event_stream():
         db = next(get_db())
-        session_id = parsed_session_id
 
         try:
-            # Create or get session
-            if session_id is None:
-                # Create new session named after first message
-                session = create_session(db, chat_input.repo_id, chat_input.question)
-                session_id = session.id
-
-                # Send session_id to frontend
+            if created_session_info is not None:
                 yield ServerSentEvent(
-                    data=json.dumps({
-                        "type": "session_created",
-                        "session_id": str(session_id),
-                        "name": session.name,
-                    }),
+                    data=json.dumps(created_session_info),
                     event="session_created",
                 )
-
-            # Save user message
-            add_message(db, session_id, "user", chat_input.question)
 
             # Run agent in worker thread and stream tool_call events as they happen
             event_q: queue.Queue[tuple[str, object]] = queue.Queue()
@@ -356,6 +403,7 @@ def chat_stream(chat_input: ChatRequest):
                         chat_input.question,
                         session_id=str(session_id) if session_id else None,
                         on_tool_call=_on_tool_call,
+                        chat_history=prior_history,
                     )
                     event_q.put(("done", resp))
                 except Exception as exc:
@@ -400,6 +448,12 @@ def chat_stream(chat_input: ChatRequest):
 
             add_message(db, session_id, "assistant", response.answer, tool_calls_data)
 
+        except SQLAlchemyError:
+            db.rollback()
+            yield ServerSentEvent(
+                data=json.dumps({"type": "error", "content": "Database error while processing chat"}),
+                event="error",
+            )
         except Exception as e:
             yield ServerSentEvent(
                 data=json.dumps({"type": "error", "content": str(e)}),
@@ -415,32 +469,47 @@ def chat_stream(chat_input: ChatRequest):
 # 5) GET /api/v1/treelist/{repo_id} — file tree
 # -------------------------------------------------------
 
-def _build_tree(root_path: str) -> list[TreeNode]:
-    """Build a tree structure from a directory."""
-    skip = {"__pycache__", ".git", "node_modules", "venv", ".venv", ".pytest_cache"}
-    nodes = []
+def _build_tree(root_path: str, repo_root: Path | None = None) -> list[TreeNode]:
+    """Build a tree structure using the centralized file-filtering policy."""
+    base_root = repo_root or Path(root_path).resolve()
+    extra_ignored = set(get_settings().extra_ignored_dirs or [])
+    ignored = IGNORED_DIRS | extra_ignored
+    nodes: list[TreeNode] = []
 
     try:
         entries = sorted(os.listdir(root_path))
     except OSError:
         return nodes
 
-    # Directories first, then files
+    # Directories first, then eligible files
     dirs = []
     files = []
     for entry in entries:
         full_path = os.path.join(root_path, entry)
+        if os.path.islink(full_path):
+            try:
+                if not Path(full_path).resolve().is_relative_to(base_root):
+                    continue
+            except OSError:
+                continue
         if os.path.isdir(full_path):
-            if entry not in skip:
+            if entry not in ignored:
                 dirs.append(entry)
         else:
-            files.append(entry)
+            if is_path_eligible(
+                full_path,
+                repo_root=base_root,
+                extra_ignored_dirs=extra_ignored,
+                check_size=True,
+                check_binary=False,
+            ):
+                files.append(entry)
 
     for d in dirs:
         full_path = os.path.join(root_path, d)
-        rel_path = d
-        children = _build_tree(full_path)
-        nodes.append(TreeNode(name=d, path=rel_path, type="directory", children=children))
+        children = _build_tree(full_path, repo_root=base_root)
+        if children:
+            nodes.append(TreeNode(name=d, path=d, type="directory", children=children))
 
     for f in files:
         nodes.append(TreeNode(name=f, path=f, type="file"))
@@ -544,11 +613,7 @@ def get_file(repo_id: str, file_path: str):
 @router.get("/repos")
 def list_repos():
     """List all indexed repos."""
-    from qdrant_client import QdrantClient
-    from ..config.settings import get_settings
-
-    settings = get_settings()
-    client = QdrantClient(url=settings.qdrant_url, api_key=settings.qdrant_api_key or None)
+    client = get_qdrant_client()
     collections = client.get_collections().collections
 
     repos = []
@@ -594,13 +659,15 @@ def get_sessions(repo_id: str):
 
 @router.get("/sessions/{repo_id}/{session_id}", response_model=SessionDetailResponse)
 def get_session_detail(repo_id: str, session_id: str):
-    """Get a session with all its messages."""
+    """Get a session with all its messages (verifying repo ownership)."""
     parsed_id = _parse_uuid(session_id, "session_id")
     db = next(get_db())
     try:
         session = get_session(db, parsed_id)
-        if not session or session.repo_id != repo_id:
+        if not session:
             raise HTTPException(status_code=404, detail="Session not found")
+        if session.repo_id != repo_id:
+            raise HTTPException(status_code=403, detail="Session does not belong to this repository")
 
         messages = get_messages(db, session.id)
 
@@ -623,6 +690,11 @@ def get_session_detail(repo_id: str, session_id: str):
                 for m in messages
             ],
         )
+    except HTTPException:
+        raise
+    except SQLAlchemyError:
+        db.rollback()
+        raise HTTPException(status_code=503, detail="Database error while loading session")
     finally:
         db.close()
 
@@ -633,14 +705,22 @@ def get_session_detail(repo_id: str, session_id: str):
 
 @router.delete("/sessions/{repo_id}/{session_id}")
 def delete_session_endpoint(repo_id: str, session_id: str):
-    """Delete a chat session and its messages."""
+    """Delete a chat session and its messages (verifying repo ownership)."""
     parsed_id = _parse_uuid(session_id, "session_id")
     db = next(get_db())
     try:
-        success = delete_session(db, parsed_id)
-        if not success:
+        session = get_session(db, parsed_id)
+        if not session:
             raise HTTPException(status_code=404, detail="Session not found")
+        if session.repo_id != repo_id:
+            raise HTTPException(status_code=403, detail="Session does not belong to this repository")
+        delete_session(db, parsed_id)
         return {"status": "deleted"}
+    except HTTPException:
+        raise
+    except SQLAlchemyError:
+        db.rollback()
+        raise HTTPException(status_code=503, detail="Database error while deleting session")
     finally:
         db.close()
 

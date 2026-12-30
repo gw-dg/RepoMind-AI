@@ -1,7 +1,7 @@
 import { useState, useEffect, useMemo } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useParams, useNavigate } from "react-router";
-import { Plus, X } from "lucide-react";
+import { Plus, X, AlertCircle, RefreshCw } from "lucide-react";
 import { ResizablePanelGroup, ResizablePanel, ResizableHandle } from "./components/ui/resizable";
 import { FileExplorer } from "./components/file-explorer";
 import { ChatPanel } from "./components/chat-panel";
@@ -57,7 +57,13 @@ export default function App() {
     return () => window.removeEventListener("keydown", handleKeyDown);
   }, []);
 
-  const { data: reposData } = useQuery({
+  const {
+    data: reposData,
+    isLoading: isReposLoading,
+    isError: isReposError,
+    error: reposError,
+    refetch: refetchRepos,
+  } = useQuery({
     queryKey: ["repos"],
     queryFn: fetchRepos,
   });
@@ -235,7 +241,15 @@ export default function App() {
                   onChange={(e) => handleRepoChange(e.target.value)}
                   className="text-sm px-3 py-1 bg-white dark:bg-zinc-950 border border-zinc-200 dark:border-zinc-800 rounded text-zinc-700 dark:text-zinc-300 focus:outline-none focus:ring-2 focus:ring-zinc-400 dark:focus:ring-zinc-600"
                 >
-                  {repos.length === 0 && <option value="">No repos indexed</option>}
+                  {repos.length === 0 && (
+                    <option value="">
+                      {isReposError
+                        ? "Failed to load repos"
+                        : isReposLoading
+                        ? "Loading repos..."
+                        : "No repos indexed"}
+                    </option>
+                  )}
                   {repos.map((r) => (
                     <option key={r.repo_id} value={r.repo_id}>
                       {r.repo_id} ({r.chunks} chunks)
@@ -264,6 +278,29 @@ export default function App() {
             )}
           </div>
         </div>
+        {isReposError && (
+          <div
+            role="alert"
+            className="px-4 py-1.5 bg-red-50 dark:bg-red-950/60 border-t border-red-200 dark:border-red-900 flex items-center justify-between gap-2 text-xs text-red-700 dark:text-red-300"
+          >
+            <div className="flex items-center gap-1.5 truncate">
+              <AlertCircle className="h-3.5 w-3.5 shrink-0" />
+              <span className="truncate">
+                Failed to load repositories:{" "}
+                {reposError instanceof Error ? reposError.message : "Backend unavailable"}
+              </span>
+            </div>
+            <Button
+              size="sm"
+              variant="outline"
+              onClick={() => refetchRepos()}
+              className="h-6 px-2 text-xs gap-1 shrink-0 border-red-300 dark:border-red-800 hover:bg-red-100 dark:hover:bg-red-900"
+            >
+              <RefreshCw className="h-3 w-3" />
+              Retry
+            </Button>
+          </div>
+        )}
         {isAddingRepo && (
           <div className="px-4 pb-2 space-y-1">
             <Progress value={Math.max(loadingProgress, 5)} className="h-1" />

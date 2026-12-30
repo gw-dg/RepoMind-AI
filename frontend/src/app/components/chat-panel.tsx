@@ -71,9 +71,11 @@ export function ChatPanel({ repoId, sessionId, onSessionCreated, onFileClick, kn
   const [messages, setMessages] = useState<Message[]>([]);
   const [input, setInput] = useState("");
   const [isLoading, setIsLoading] = useState(false);
+  const [isLoadingHistory, setIsLoadingHistory] = useState(false);
   const scrollRef = useRef<HTMLDivElement>(null);
   const botMessageIdRef = useRef<string | null>(null);
   const abortControllerRef = useRef<AbortController | null>(null);
+  const justCreatedSessionRef = useRef<string | null>(null);
   const currentSessionId = useRef<string | null>(sessionId);
   const queryClient = useQueryClient();
 
@@ -88,27 +90,53 @@ export function ChatPanel({ repoId, sessionId, onSessionCreated, onFileClick, kn
     currentSessionId.current = sessionId;
   }, [sessionId]);
 
-  // Load messages when session changes
+  // Load messages when session changes, cancelling stale in-flight fetches cleanly
   useEffect(() => {
     if (!sessionId || !repoId) {
+      setIsLoadingHistory(false);
       setMessages([]);
       return;
     }
 
-    fetchSessionMessages(repoId, sessionId).then((data) => {
-      const loaded: Message[] = data.messages.map((m) => ({
-        id: m.id,
-        role: m.role as "user" | "assistant",
-        content: m.content,
-        toolCalls: m.tool_calls?.map((tc) => ({
-          name: tc.tool,
-          args: tc.args ? JSON.stringify(tc.args) : undefined,
-        })),
-      }));
-      setMessages(loaded);
-    }).catch(() => {
-      setMessages([]);
-    });
+    if (justCreatedSessionRef.current === sessionId) {
+      justCreatedSessionRef.current = null;
+      return;
+    }
+
+    let cancelled = false;
+    const historyController = new AbortController();
+    setIsLoadingHistory(true);
+
+    fetchSessionMessages(repoId, sessionId, historyController.signal)
+      .then((data) => {
+        if (cancelled) return;
+        const loaded: Message[] = data.messages.map((m) => ({
+          id: m.id,
+          role: m.role as "user" | "assistant",
+          content: m.content,
+          toolCalls: m.tool_calls?.map((tc) => ({
+            name: tc.tool,
+            args: tc.args ? JSON.stringify(tc.args) : undefined,
+          })),
+        }));
+        setMessages(loaded);
+      })
+      .catch((err) => {
+        if (cancelled || (err instanceof DOMException && err.name === "AbortError")) {
+          return;
+        }
+        setMessages([]);
+      })
+      .finally(() => {
+        if (!cancelled) {
+          setIsLoadingHistory(false);
+        }
+      });
+
+    return () => {
+      cancelled = true;
+      historyController.abort();
+    };
   }, [sessionId, repoId]);
 
   // Auto-scroll
@@ -152,6 +180,7 @@ export function ChatPanel({ repoId, sessionId, onSessionCreated, onFileClick, kn
       for await (const parsed of streamChat(repoId, question, currentSessionId.current, controller.signal)) {
         if (parsed.type === "session_created" && parsed.session_id) {
           currentSessionId.current = parsed.session_id;
+          justCreatedSessionRef.current = parsed.session_id;
           onSessionCreated(parsed.session_id);
           queryClient.invalidateQueries({ queryKey: ["sessions", repoId] });
         } else if (parsed.type === "tool_call") {
@@ -227,9 +256,16 @@ export function ChatPanel({ repoId, sessionId, onSessionCreated, onFileClick, kn
 
       <div className="flex-1 overflow-auto">
         <div className="px-6 py-4 space-y-6">
-          {messages.length === 0 && (
+          {messages.length === 0 && !isLoadingHistory && (
             <div className="text-sm text-zinc-400 text-center py-12">
               Ask anything about this repo...
+            </div>
+          )}
+
+          {isLoadingHistory && messages.length === 0 && (
+            <div className="flex items-center justify-center gap-2 text-sm text-zinc-400 py-12">
+              <Loader2 className="w-4 h-4 animate-spin" />
+              <span>Loading session...</span>
             </div>
           )}
 

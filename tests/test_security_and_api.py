@@ -77,16 +77,24 @@ class TestSecurityAndApiRegression(unittest.TestCase):
             progress_store.remove(repo_id)
 
     def test_ingest_repo_strips_dot_git_suffix(self):
-        """URLs ending in .git should normalize repo_id without .git."""
+        """URLs ending in .git should produce the exact same collision-resistant repo_id without .git."""
         with patch("app.api.routes_v1.threading.Thread") as mock_thread:
-            resp = self.client.post(
+            resp_git = self.client.post(
                 "/api/v1/repo",
                 json={"github_url": "https://github.com/user/my-repo.git"},
             )
-            self.assertEqual(resp.status_code, 200)
-            self.assertEqual(resp.json()["repo_id"], "my-repo")
-            mock_thread.return_value.start.assert_called_once()
-        progress_store.remove("my-repo")
+            resp_plain = self.client.post(
+                "/api/v1/repo",
+                json={"github_url": "https://github.com/user/my-repo/"},
+            )
+            self.assertEqual(resp_git.status_code, 200)
+            self.assertEqual(resp_plain.status_code, 200)
+            repo_id = resp_git.json()["repo_id"]
+            self.assertEqual(repo_id, resp_plain.json()["repo_id"])
+            self.assertTrue(repo_id.startswith("user__my-repo-"))
+            self.assertNotIn(".git", repo_id)
+            self.assertEqual(mock_thread.return_value.start.call_count, 1)
+        progress_store.remove(repo_id)
 
     def test_invalid_uuid_returns_400(self):
         """Malformed session UUIDs must return HTTP 400, not 500."""

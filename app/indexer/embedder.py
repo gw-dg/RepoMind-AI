@@ -37,6 +37,8 @@ def _ensure_api_keys() -> None:
         os.environ["GEMINI_API_KEY"] = settings.gemini_api_key
     if settings.groq_api_key:
         os.environ["GROQ_API_KEY"] = settings.groq_api_key
+    if settings.ollama_api_base:
+        os.environ.setdefault("OLLAMA_API_BASE", settings.ollama_api_base)
 
 
 def _is_local_model() -> bool:
@@ -58,6 +60,7 @@ def _embed_texts_local(
     from .progress import progress_store
 
     settings = get_settings()
+    _ensure_api_keys()
     vectors: list[list[float]] = []
 
     batch_size = settings.embedding_batch_size
@@ -73,13 +76,14 @@ def _embed_texts_local(
         if repo_id and job_id and progress_store.is_cancelled(repo_id, job_id):
             raise InterruptedError(f"Indexing cancelled for {repo_id}")
 
-        batch = texts[i : i + batch_size]
+        batch = [t[:12000] if t else " " for t in texts[i : i + batch_size]]
         logger.info(f"Embedding batch {batch_idx + 1}/{total_batches} ({len(batch)} texts) [local]")
 
         batch_start = time.time()
         response = litellm.embedding(
             model=settings.embedding_model,
             input=batch,
+            timeout=120,
         )
         for item in response.data:
             vectors.append(item["embedding"])

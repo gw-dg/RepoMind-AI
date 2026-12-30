@@ -61,7 +61,8 @@ class TestRoutesEdgeCases(unittest.TestCase):
         self.assertEqual(resp.json()["status"], "not_found")
 
     def test_ingest_repo_returns_already_processing(self):
-        repo_id = "busy-repo"
+        from app.repo_extractor.repo_cloner import canonical_repo_id
+        repo_id = canonical_repo_id("https://github.com/user/busy-repo")
         job_id = progress_store.create(repo_id)
         progress_store.update(repo_id, job_id, status="embedding")
         try:

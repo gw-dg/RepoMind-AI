@@ -2,6 +2,7 @@ import os
 
 import litellm
 
+from ..config.llm import rate_limited_completion
 from ..config.settings import get_settings
 from ..retriever.retriever import retrieve
 from .models import RAGResponse
@@ -48,7 +49,7 @@ def ask(
     user_message = build_prompt(query, context)
 
     # 3. Call LLM
-    response = litellm.completion(
+    response = rate_limited_completion(
         model=settings.llm_model,
         messages=[
             {"role": "system", "content": SYSTEM_PROMPT},

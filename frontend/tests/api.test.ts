@@ -58,7 +58,10 @@ test("API client builds expected endpoints, methods, and query encodings", async
     await fetchSessionMessages("my-repo", "sess-123");
     await deleteSession("my-repo", "sess-123");
 
-    assert.equal(calls.length, 11);
+    const ac = new AbortController();
+    await fetchSessionMessages("my-repo", "sess-123", ac.signal);
+
+    assert.equal(calls.length, 12);
     assert.ok(calls[0].url.endsWith("/api/v1/repos"));
     assert.ok(calls[1].url.endsWith("/api/v1/treelist/my-repo"));
     assert.ok(calls[2].url.endsWith("/api/v1/graph/my-repo"));
@@ -71,6 +74,7 @@ test("API client builds expected endpoints, methods, and query encodings", async
     assert.ok(calls[8].url.endsWith("/api/v1/sessions/my-repo"));
     assert.ok(calls[9].url.endsWith("/api/v1/sessions/my-repo/sess-123"));
     assert.equal(calls[10].init?.method, "DELETE");
+    assert.equal(calls[11].init?.signal, ac.signal);
   } finally {
     globalThis.fetch = originalFetch;
   }

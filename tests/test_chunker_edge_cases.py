@@ -43,8 +43,7 @@ class TestChunkerEdgeCases(unittest.TestCase):
                 )
                 chunks = chunk_file(filename, code)
                 self.assertIsInstance(chunks, list)
-                # Note: tsx is in LanguageLoader but missing from QUERY_MAP!
-                if lang in QUERY_MAP:
+                if lang in QUERY_MAP or lang in {"scala", "swift", "bash"}:
                     self.assertGreater(
                         len(chunks), 0, f"Expected >0 chunks for {lang} ({filename})"
                     )
